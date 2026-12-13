@@ -164,6 +164,8 @@ public struct SessionPreferences: Sendable, Hashable {
     public var isAudioMuted = false
     /// High Performance displays are HDR where the screen showing them can show it.
     public var isHDREnabled = true
+    public var showsPerformance = true
+    public var performancePosition = PerformancePosition.topRight
     /// Content follows the fingers (the default on Apple devices) rather than the scroll bar.
     public var naturalScrolling = true
     /// Multiplier for relative pointer movement in trackpad mode, 0.5 (slow) to 2 (fast).
@@ -199,6 +201,8 @@ public struct SessionPreferences: Sendable, Hashable {
     private static let zoomModeKey = "session.zoomMode"
     private static let audioMutedKey = "session.audioMuted"
     private static let hdrKey = "session.hdr"
+    private static let performanceKey = "session.performance"
+    private static let positionKey = "session.performancePosition"
     private static let secondaryDisplayEdgeKey = "input.secondaryDisplayEdge"
     private static let displayZoomKey = "display.zoom"
     private static let avoidsCameraKey = "display.avoidsCamera"
@@ -229,6 +233,10 @@ public struct SessionPreferences: Sendable, Hashable {
         default: zoomMode = .fit
         }
         isAudioMuted = defaults.bool(forKey: Self.audioMutedKey)
+        showsPerformance = defaults.object(forKey: Self.performanceKey) as? Bool ?? true
+        if let point = defaults.array(forKey: Self.positionKey) as? [Double], point.count == 2 {
+            performancePosition = PerformancePosition(x: point[0], y: point[1])
+        }
         if defaults.object(forKey: Self.hdrKey) != nil { isHDREnabled = defaults.bool(forKey: Self.hdrKey) }
         if let raw = defaults.string(forKey: Self.secondaryDisplayEdgeKey), let edge = DisplayEdge(rawValue: raw) { secondaryDisplayEdge = edge }
         if let raw = defaults.string(forKey: Self.displayZoomKey), let zoom = DisplayZoom(rawValue: raw) { displayZoom = zoom }
@@ -257,6 +265,8 @@ public struct SessionPreferences: Sendable, Hashable {
         defaults.set(zoom, forKey: Self.zoomModeKey)
         defaults.set(isAudioMuted, forKey: Self.audioMutedKey)
         defaults.set(isHDREnabled, forKey: Self.hdrKey)
+        defaults.set(showsPerformance, forKey: Self.performanceKey)
+        defaults.set([Double(performancePosition.x), Double(performancePosition.y)], forKey: Self.positionKey)
         defaults.set(secondaryDisplayEdge.rawValue, forKey: Self.secondaryDisplayEdgeKey)
         defaults.set(displayZoom.rawValue, forKey: Self.displayZoomKey)
         defaults.set(avoidsCamera, forKey: Self.avoidsCameraKey)

@@ -83,6 +83,23 @@ public final class SessionModel: Identifiable {
     /// High Dynamic Range: High Performance displays are HDR where the screen showing them can
     /// show it. On unless the user turned it off; kept across sessions.
     public private(set) var isHDREnabled: Bool
+    public private(set) var showsPerformance: Bool
+    public private(set) var performancePosition: PerformancePosition
+    public private(set) var performanceHistory = PerformanceHistory()
+
+    public func setShowsPerformance(_ visible: Bool) {
+        showsPerformance = visible
+        var preferences = SessionPreferences(defaults: dependencies.defaults)
+        preferences.showsPerformance = visible
+        preferences.save(to: dependencies.defaults)
+    }
+
+    public func movePerformanceOverlay(to position: PerformancePosition) {
+        performancePosition = position
+        var preferences = SessionPreferences(defaults: dependencies.defaults)
+        preferences.performancePosition = position
+        preferences.save(to: dependencies.defaults)
+    }
     /// The screen the session's window is on can show HDR.
     public private(set) var windowScreenShowsHDR = false
     /// The window's screen has said whether it can show HDR at all.
@@ -147,6 +164,7 @@ public final class SessionModel: Identifiable {
     /// The SSH connection carrying a tunnelled session; closed after the session it carries.
     @ObservationIgnored private var tunnel: (any SSHSessionHandle)?
     @ObservationIgnored private var connectTask: Task<Void, Never>?
+    @ObservationIgnored private var statisticsTask: Task<Void, Never>?
     @ObservationIgnored private var sessionTasks: [Task<Void, Never>] = []
     @ObservationIgnored private var bannerTask: Task<Void, Never>?
     @ObservationIgnored private var timerTask: Task<Void, Never>?
@@ -275,6 +293,8 @@ public final class SessionModel: Identifiable {
         let preferences = SessionPreferences(defaults: dependencies.defaults)
         isAudioMuted = dependencies.mutesAudio || preferences.isAudioMuted
         isHDREnabled = preferences.isHDREnabled
+        showsPerformance = preferences.showsPerformance
+        performancePosition = preferences.performancePosition
         uiState = SessionUIState(preferences: preferences)
         inputPreferences = preferences
         let gestures = preferences.gestureConfiguration
@@ -613,9 +633,29 @@ public final class SessionModel: Identifiable {
         }
     }
 
+    /// The menu can reveal the seconds leading up to a stall even if the overlay was hidden.
+    private func samplePerformance(from source: (any SessionStatisticsSource)?) {
+        guard let source, !isInBackground else {
+            statisticsTask?.cancel()
+            statisticsTask = nil
+            performanceHistory = PerformanceHistory()
+            return
+        }
+        // Unrelated capability changes must not restart the sampling interval.
+        guard statisticsTask == nil else { return }
+        statisticsTask = Task { [weak self] in
+            for await sample in source.statistics() {
+                guard !Task.isCancelled, let self else { return }
+                self.performanceHistory.record(sample, at: sample.measuredAt ?? .now)
+            }
+            if !Task.isCancelled { self?.statisticsTask = nil }
+        }
+    }
+
     private func startCapabilityConsumers(for outcome: ConnectionLadder.Outcome) {
         let session = outcome.session
         let capabilities = session.capabilities
+        samplePerformance(from: capabilities.statistics.value)
         if let output = capabilities.audio.value {
             audio.start(output.chunks())
         }
@@ -650,6 +690,7 @@ public final class SessionModel: Identifiable {
             apply(layout: layout, restartRenderer: false)
         case .capabilitiesChanged(let capabilities):
             setFeatures(SessionFeatures(capabilities))
+            samplePerformance(from: capabilities.statistics.value)
             files.setBuiltIn(capabilities.fileTransfer.value)
             if (capabilities.clipboard.value != nil) != clipboard.isAvailable {
                 clipboard.connected(capabilities.clipboard.value, isEncrypted: isSessionEncrypted)
@@ -759,6 +800,7 @@ public final class SessionModel: Identifiable {
         externalShownDisplay = nil
         session = nil
         resetKeyboardDocument()
+        samplePerformance(from: nil)
         uiState.isPasswordEntryPresented = false
         deckChanged()
     }
@@ -910,6 +952,7 @@ public final class SessionModel: Identifiable {
     public func sceneDidEnterBackground() {
         if !isInBackground { enteredBackgroundAt = dependencies.clock.now }
         isInBackground = true
+        samplePerformance(from: nil)
         // Whoever has the device next must pass Face ID again before protected secrets are used.
         prompts.lockProtectedSecrets()
         // Already stopped when the app resigned active; this covers a path that skipped that.
@@ -935,7 +978,10 @@ public final class SessionModel: Identifiable {
         let wasInBackground = isInBackground
         isInBackground = false
         clipboard.setActive(true)
-        if let session { setSuspended(false, session) }
+        if let session {
+            setSuspended(false, session)
+            samplePerformance(from: session.capabilities.statistics.value)
+        }
         guard wasInBackground else { return }
         if let since = enteredBackgroundAt, dependencies.clock.now.timeIntervalSince(since) >= Self.reconnectLimit {
             endAfterLongAbsence()
