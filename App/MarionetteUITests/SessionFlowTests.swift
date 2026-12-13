@@ -11,6 +11,78 @@ final class SessionFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testOverlayMovesFreelyAndSnapsClearOfTheToolbar() {
+        let app = XCUIApplication.marionette(autoConnect: true)
+        let overlay = app.buttons["performance-overlay"].waitToExist()
+        let menu = app.moreMenu.waitToExist()
+        let center = CGVector(dx: 0.5, dy: 0.5)
+        let middle = app.coordinate(withNormalizedOffset: center)
+        XCTAssertGreaterThan(overlay.frame.minY, app.buttons["close-session"].frame.maxY)
+        overlay.coordinate(withNormalizedOffset: center).press(forDuration: 0.2, thenDragTo: middle)
+        XCTAssertEqual(overlay.frame.midX, middle.screenPoint.x, accuracy: 10)
+        XCTAssertEqual(overlay.frame.midY, middle.screenPoint.y, accuracy: 10)
+        let bottomLeft = app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.98))
+        overlay.coordinate(withNormalizedOffset: center).press(forDuration: 0.2, thenDragTo: bottomLeft)
+        XCTAssertFalse(overlay.frame.intersects(menu.frame))
+        let corner = overlay.frame
+        overlay.tap()
+        XCTAssertTrue(overlay.wait(for: \.frame.width, toEqual: 268, timeout: 5))
+        XCTAssertEqual(overlay.frame.minX, corner.minX, accuracy: 2)
+        XCTAssertEqual(overlay.frame.maxY, corner.maxY, accuracy: 2)
+    }
+
+    @MainActor
+    func testPerformanceOverlayInStandardMode() {
+        let app = XCUIApplication.marionette(scenario: "standard", autoConnect: true)
+        app.remoteDisplay.waitToExist()
+        XCTAssertTrue(app.waitForRemoteDisplay(containing: "Standard"))
+        let overlay = app.buttons["performance-overlay"].waitToExist()
+        overlay.tap()
+        XCTAssertTrue(overlay.wait(for: \.frame.width, toEqual: 268, timeout: 5))
+        let details = overlay.value as? String ?? ""
+        XCTAssertTrue(details.contains("Adaptive"))
+        XCTAssertTrue(details.contains("Decode Time"))
+        XCTAssertFalse(details.contains("Jitter"))
+        XCTAssertFalse(details.contains("Packet Loss"))
+    }
+
+    @MainActor
+    func testPerformanceOverlay() {
+        let app = XCUIApplication.marionette()
+        let computer = app.buttons["computer-Studio Mac"]
+        computer.waitToExist().tap()
+        let overlay = app.buttons["performance-overlay"].waitToExist()
+        let compact = overlay.frame
+        overlay.tap()
+        XCTAssertTrue(overlay.wait(for: \.frame.width, toEqual: 268, timeout: 5))
+        XCTAssertGreaterThan(overlay.frame.height, compact.height)
+        XCTAssertTrue((overlay.value as? String ?? "").contains("Decode Time"))
+        overlay.tap()
+        XCTAssertTrue(overlay.wait(for: \.frame, toEqual: compact, timeout: 5))
+        let center = overlay.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        center.press(forDuration: 0.2, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.65)))
+        XCTAssertGreaterThan(overlay.frame.minY, compact.minY)
+        XCTAssertEqual(overlay.frame.height, compact.height, accuracy: 1)
+        app.buttons["close-session"].tap()
+        computer.waitToExist()
+        app.openSettings()
+        let setting = app.switches["performance-overlay-setting"]
+        for _ in 0..<4 where !setting.isHittable { app.swipeUp() }
+        setting.waitToExist()
+        XCTAssertEqual(setting.value as? String, "1")
+        flip(setting)
+        XCTAssertEqual(setting.value as? String, "0")
+        app.buttons["Done"].tap()
+        computer.waitToExist().tap()
+        app.remoteDisplay.waitToExist()
+        XCTAssertTrue(app.waitForRemoteDisplay(containing: "High Performance"))
+        XCTAssertFalse(overlay.exists)
+        app.tool("Performance Overlay").tap()
+        overlay.waitToExist()
+        XCTAssertTrue((overlay.value as? String ?? "").contains("Mbps"))
+    }
+
+    @MainActor
     func testConnectTypeClickZoomAndDisconnect() {
         let app = XCUIApplication.marionette()
         app.buttons["computer-Studio Mac"].waitToExist().tap()

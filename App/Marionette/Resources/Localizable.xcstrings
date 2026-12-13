@@ -32,6 +32,8 @@
         }
       }
     },
+    "%@, Codec %@" : {},
+    "%@, Decode Time %@" : {},
     "%@, Invalid" : {
       "localizations" : {
         "zh-Hans" : {
@@ -42,6 +44,7 @@
         }
       }
     },
+    "%@, Jitter %@" : {},
     "%@, let go to copy" : {
       "localizations" : {
         "zh-Hans" : {
@@ -52,6 +55,10 @@
         }
       }
     },
+    "%@, Longest Frame Gap %@" : {},
+    "%@, Packet Loss %@" : {},
+    "%@, Resolution %lld × %lld" : {},
+    "%@, Round Trip %@" : {},
     "%lld Items" : {
       "localizations" : {
         "zh-Hans" : {
@@ -462,6 +469,7 @@
         }
       }
     },
+    "Codec" : {},
     "Command" : {
       "localizations" : {
         "zh-Hans" : {
@@ -472,6 +480,7 @@
         }
       }
     },
+    "Compact, %@, %@" : {},
     "Computers" : {
       "localizations" : {
         "zh-Hans" : {
@@ -702,6 +711,7 @@
         }
       }
     },
+    "Decode Time" : {},
     "Default Input" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1032,6 +1042,7 @@
         }
       }
     },
+    "Expanded, %@, %@" : {},
     "External Display" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1422,6 +1433,7 @@
         }
       }
     },
+    "Jitter" : {},
     "Keep Editing" : {
       "localizations" : {
         "zh-Hans" : {
@@ -1722,6 +1734,7 @@
         }
       }
     },
+    "Longest Frame Gap" : {},
     "Mac" : {
       "localizations" : {
         "zh-Hans" : {
@@ -2172,6 +2185,7 @@
         }
       }
     },
+    "Packet Loss" : {},
     "Page Down" : {
       "localizations" : {
         "zh-Hans" : {
@@ -2282,6 +2296,7 @@
         }
       }
     },
+    "Performance Overlay" : {},
     "pg dn" : {
       "localizations" : {
         "zh-Hans" : {
@@ -2512,6 +2527,7 @@
         }
       }
     },
+    "Resolution" : {},
     "Restore Purchase" : {
       "localizations" : {
         "zh-Hans" : {
@@ -2542,6 +2558,7 @@
         }
       }
     },
+    "Round Trip" : {},
     "Same as Address" : {
       "localizations" : {
         "zh-Hans" : {

@@ -13,6 +13,7 @@ public enum SessionTool: String, Sendable, Hashable, Codable, CaseIterable, Iden
     case scaleToFit
     case view
     case quality
+    case performanceOverlay
     case highDynamicRange
     case curtain
     case shortcuts
@@ -54,6 +55,7 @@ public enum SessionTool: String, Sendable, Hashable, Codable, CaseIterable, Iden
         case .scaleToFit: String(localized: "Scale to Fit", bundle: #bundle)
         case .view: String(localized: "View", bundle: #bundle)
         case .quality: String(localized: "Quality", bundle: #bundle)
+        case .performanceOverlay: String(localized: "Performance Overlay", bundle: #bundle)
         case .highDynamicRange: String(localized: "High Dynamic Range", bundle: #bundle)
         case .curtain: String(localized: "Curtain Mode", bundle: #bundle)
         case .shortcuts: String(localized: "Keyboard Shortcuts", bundle: #bundle)

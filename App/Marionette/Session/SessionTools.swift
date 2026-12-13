@@ -16,6 +16,7 @@ extension SessionTool {
         case .scaleToFit: "arrow.up.left.and.down.right.magnifyingglass"
         case .view: "display.2"
         case .quality: "dial.medium"
+        case .performanceOverlay: "waveform.path.ecg"
         // Screen Sharing's symbol for the same setting.
         case .highDynamicRange: "square.stack.3d.up"
         case .curtain: "lock.display"
@@ -34,6 +35,7 @@ extension SessionModel {
         case .inputMode, .inputPanel, .paste, .actualSize, .scaleToFit, .shortcuts, .files: true
         case .view: layout.displays.count > 1 || !availableExternalDisplayModes.isEmpty
         case .quality: !features.qualityPresets.isEmpty
+        case .performanceOverlay: features.statistics.isAvailable
         case .highDynamicRange: offersHDR
         case .curtain: features.curtain != .unavailable(.notSupportedByBackend)
         case .sound: features.audio.isAvailable
@@ -79,6 +81,9 @@ struct SessionToolControl: View {
             Menu(tool.title, systemImage: tool.systemImage) { viewMenu }
                 .accessibilityIdentifier("view-menu")
         case .quality: quality
+        case .performanceOverlay:
+            Toggle(tool.title, systemImage: tool.systemImage, isOn: Binding(get: { session.showsPerformance }, set: session.setShowsPerformance))
+                .accessibilityIdentifier("toggle-performance-overlay")
         case .highDynamicRange:
             // Off and disabled where HDR cannot happen; the choice itself is kept for when it can.
             Toggle(tool.title, systemImage: tool.systemImage, isOn: Binding(get: { session.isHDREnabled && session.isHDRAvailable }, set: { session.setHDREnabled($0) }))

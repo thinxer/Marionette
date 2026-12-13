@@ -131,6 +131,13 @@ struct RemoteDisplayStage: View {
         // The keyboard must not resize the stage; the viewport model slides the desktop instead.
         .ignoresSafeArea(isDocked ? [] : .keyboard)
         .background { Color.black.ignoresSafeArea() }
+        .overlay {
+            if session.phase == .connected, session.showsPerformance, session.features.statistics.isAvailable, bar != nil,
+               session.fileDrags.remoteDrag == nil || session.dropWellSurface != .device {
+                PerformanceOverlay(session: session)
+                    .modifier(ClearOfBar(insets: barInsets, isBelowWindowControls: session.uiState.isWindowed))
+            }
+        }
         .overlay { StageStatus(session: session).modifier(ClearOfBar(insets: barInsets)) }
         .overlay(alignment: .top) {
             // The drop well has the top of the picture while files are dragged there; a notice waits. It
