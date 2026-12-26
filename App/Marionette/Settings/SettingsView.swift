@@ -60,6 +60,8 @@ struct SettingsView: View {
                         Toggle("Avoid Camera", isOn: $preferences.avoidsCamera)
                             .accessibilityIdentifier("avoid-camera")
                     }
+                    Toggle("Performance Overlay", isOn: $preferences.showsPerformance)
+                        .accessibilityIdentifier("performance-overlay-setting")
                     Picker("Display Zoom", selection: $preferences.displayZoom) {
                         ForEach(DisplayZoom.allCases, id: \.self) { zoom in
                             Text(zoom.title).tag(zoom)
@@ -112,6 +114,7 @@ struct SettingsView: View {
                 stored.clipboardMode = new.clipboardMode
                 stored.pressesReturnAfterLoginPassword = new.pressesReturnAfterLoginPassword
                 stored.avoidsCamera = new.avoidsCamera
+                stored.showsPerformance = new.showsPerformance
                 stored.displayZoom = new.displayZoom
                 stored.save(to: environment.defaults)
             }
