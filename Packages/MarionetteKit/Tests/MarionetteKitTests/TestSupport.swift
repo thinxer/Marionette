@@ -174,6 +174,10 @@ extension InputEvent {
     var touch: TouchEvent? {
         if case .touch(let event) = self { event } else { nil }
     }
+
+    var gesture: GestureEvent? {
+        if case .gesture(let event) = self { event } else { nil }
+    }
 }
 
 func tap(at point: ViewPoint, time: Double = 1) -> [[TouchSample]] {

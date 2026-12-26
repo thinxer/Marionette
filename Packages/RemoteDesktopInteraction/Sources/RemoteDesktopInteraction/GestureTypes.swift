@@ -155,8 +155,8 @@ public struct GestureConfiguration: Sendable, Hashable {
     /// Trackpad mode: how far a finger travels before the pointer starts to follow it. Smaller than
     /// ``tapSlop`` so small, slow corrections are possible.
     public var pointerMoveSlop = 4.0
-    /// The surface is a trackpad of its own, not the remote picture, and behaves like a Mac's: pinch
-    /// and rotate go to the remote app as gestures, a two-finger double tap is smart zoom, a
+    /// Pinch and rotate go to the remote app as trackpad gestures. On the dedicated on-screen
+    /// trackpad this also enables the other Mac gestures: a two-finger double tap is smart zoom, a
     /// three-finger tap looks up, and three-finger swipes show Mission Control and Application
     /// Windows or move between spaces. A two-finger tap then clicks a moment later, once it is clear
     /// it was not the first half of a double tap.

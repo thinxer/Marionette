@@ -113,6 +113,8 @@ public struct SimulationScenario: Sendable {
     /// The most fingers the machine takes as a touch screen of its own; 0 for none, as before
     /// macOS 27.3.
     public var touchContacts = 0
+    /// Whether a hardware trackpad can magnify and rotate in the remote app.
+    public var supportsTrackpadGestures = true
     /// Produce a continuous test tone on the audio capability.
     public var playsTone = true
     /// Whether the session reports itself encrypted (``SessionInfo/isEncrypted``), as Apple's
@@ -147,6 +149,7 @@ public struct SimulationScenario: Sendable {
         scenario.playsTone = false
         scenario.encryptsSession = false
         scenario.fileDrags = nil
+        scenario.supportsTrackpadGestures = false
         return scenario
     }
 

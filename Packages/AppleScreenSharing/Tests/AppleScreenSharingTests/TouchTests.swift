@@ -131,6 +131,7 @@ private func finger(_ id: Int, _ x: Double, _ y: Double, _ phase: TouchEvent.Con
     @Test func aViewerThatMayOnlyWatchTakesNoTouches() async throws {
         let (session, _) = try await Self.connect { $0.isObserveOnly = true }
         #expect(session.capabilities.touch.unavailableReason == .notPermitted)
+        #expect(session.capabilities.trackpadGestures.unavailableReason == .notPermitted)
         await session.disconnect()
     }
 
@@ -168,8 +169,10 @@ private func finger(_ id: Int, _ x: Double, _ y: Double, _ phase: TouchEvent.Con
         await until("the release") { mac.touches.count == 2 }
         #expect(mac.touches.last?.report.contacts.map(\.isCancelled) == [true])
         #expect(session.capabilities.touch.unavailableReason == .notPermitted)
+        #expect(session.capabilities.trackpadGestures.unavailableReason == .notPermitted)
         mac.sendStatus(9)
         await until("touches to come back") { session.capabilities.touch.isAvailable }
+        #expect(session.capabilities.trackpadGestures.isAvailable)
         session.input.send(.releaseAll)
         try session.point(1, 1)
         await until("the pointer") { mac.pointerEvents == 1 }
@@ -187,6 +190,7 @@ private func finger(_ id: Int, _ x: Double, _ y: Double, _ phase: TouchEvent.Con
         let session = try await backend.connect(ScriptedHighPerformanceTests.request(transport))
         let mac = transport.latest
         #expect(session.capabilities.touch.isAvailable)
+        #expect(session.capabilities.trackpadGestures.isAvailable)
         try session.touch([finger(0, 319, 0)])
         await until("the touch", timeout: .seconds(10)) { mac.touches.count == 1 }
         let touch = try #require(mac.touches.first)

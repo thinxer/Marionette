@@ -268,9 +268,21 @@ final class InputCaptureView: UIView, UIPointerInteractionDelegate, UIGestureRec
             if type == .continuous { scroll.delegate = self }
             addGestureRecognizer(scroll)
         }
+        // Trackpad transforms have no touches. Fingers on the picture still go through forward(_:phase:event:).
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
         pinch.allowedTouchTypes = []
         addGestureRecognizer(pinch)
+        let rotation = UIRotationGestureRecognizer(target: self, action: #selector(rotated(_:)))
+        rotation.allowedTouchTypes = []
+        addGestureRecognizer(rotation)
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // A turn that would do nothing must not win over a local pinch.
+        if gestureRecognizer is UIRotationGestureRecognizer {
+            return session?.acceptsInput == true && session?.features.trackpadGestures.isAvailable == true
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
@@ -288,15 +300,18 @@ final class InputCaptureView: UIView, UIPointerInteractionDelegate, UIGestureRec
         return true
     }
 
-    @objc private func scrolled(_ recognizer: UIPanGestureRecognizer) {
-        let phase: ScrollEvent.Phase
+    private static func phase(of recognizer: UIGestureRecognizer) -> ScrollEvent.Phase? {
         switch recognizer.state {
-        case .began: phase = .began
-        case .changed: phase = .changed
-        case .ended: phase = .ended
-        case .cancelled, .failed: phase = .cancelled
-        default: return
+        case .began: .began
+        case .changed: .changed
+        case .ended: .ended
+        case .cancelled, .failed: .cancelled
+        default: nil
         }
+    }
+
+    @objc private func scrolled(_ recognizer: UIPanGestureRecognizer) {
+        guard let phase = Self.phase(of: recognizer) else { return }
         let translation = recognizer.translation(in: self)
         let velocity = recognizer.velocity(in: self)
         recognizer.setTranslation(.zero, in: self)
@@ -311,9 +326,15 @@ final class InputCaptureView: UIView, UIPointerInteractionDelegate, UIGestureRec
     }
 
     @objc private func pinched(_ recognizer: UIPinchGestureRecognizer) {
-        guard recognizer.state == .changed else { return }
-        session?.pointerMagnified(by: recognizer.scale, at: ViewPoint(recognizer.location(in: self)))
+        guard let phase = Self.phase(of: recognizer) else { return }
+        session?.pointerMagnified(by: recognizer.scale, at: ViewPoint(recognizer.location(in: self)), phase: phase)
         recognizer.scale = 1
+    }
+
+    @objc private func rotated(_ recognizer: UIRotationGestureRecognizer) {
+        guard let phase = Self.phase(of: recognizer) else { return }
+        session?.pointerRotated(by: recognizer.rotation, at: ViewPoint(recognizer.location(in: self)), phase: phase)
+        recognizer.rotation = 0
     }
 
     // MARK: Hardware keyboard

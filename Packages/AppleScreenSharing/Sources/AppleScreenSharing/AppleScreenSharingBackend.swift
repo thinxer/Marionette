@@ -611,6 +611,7 @@ public final class ARDSession: RemoteSession {
     func start() async {
         core.shared.withLock { shared in
             shared.capabilities = makeCapabilities()
+            shared.capabilities.trackpadGestures = core.trackpadGestureCapability(for: shared)
             // Settled by the first layout.
             shared.capabilities.curtain = core.curtainCapability(for: shared)
             shared.capabilities.touch = core.touchCapability(for: shared)

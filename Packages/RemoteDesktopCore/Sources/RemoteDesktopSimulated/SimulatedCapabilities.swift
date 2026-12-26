@@ -54,6 +54,11 @@ extension SimulatedSessionCore {
             ? .unavailable(.requiresMode(.standard))
             : .available(SimulatedCurtain(core: self, isCurtained: false))
         if scenario.providesStatistics { capabilities.statistics = .available(SimulatedStatistics(core: self)) }
+        if !scenario.supportsTrackpadGestures {
+            capabilities.trackpadGestures = .unavailable(.notSupportedByServer)
+        } else {
+            capabilities.trackpadGestures = options.controlMode == .observe ? .unavailable(.notPermitted) : .available(())
+        }
         if scenario.touchContacts == 0 {
             capabilities.touch = .unavailable(.notSupportedByServer)
         } else if options.controlMode == .observe {

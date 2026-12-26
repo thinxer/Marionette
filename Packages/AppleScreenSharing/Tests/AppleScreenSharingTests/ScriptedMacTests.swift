@@ -520,6 +520,7 @@ private func expected(width: Int, height: Int, generation: (Int, Int) -> Int = {
     @Test func wayshareIsLoggedInToWithSRPAndRunsInRecords() async throws {
         let transport = ScriptedMacTransport(options: Self.wayshare)
         let session = try await AppleScreenSharingBackend().connect(request(transport))
+        #expect(session.capabilities.trackpadGestures.unavailableReason == .notSupportedByServer)
         let server = transport.latest
         #expect(server.record.withLock { $0.srpLogins.map(\.proofAccepted) } == [true])
         #expect(session.info.isServerAuthenticated && session.info.isEncrypted)
@@ -852,6 +853,8 @@ private func expected(width: Int, height: Int, generation: (Int, Int) -> Int = {
     @Test func gesturesReachTheMacAsScreenSharingSendsThem() async throws {
         let transport = ScriptedMacTransport()
         let session = try await AppleScreenSharingBackend().connect(request(transport))
+        #expect(session.capabilities.trackpadGestures.isAvailable)
+        #expect(!session.capabilities.touch.isAvailable)
         let mac = transport.latest
         let display = try #require(session.layout.displays.first)
         let generation = session.layout.generation

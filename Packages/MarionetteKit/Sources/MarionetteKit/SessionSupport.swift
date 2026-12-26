@@ -121,6 +121,8 @@ public struct SessionFeatures: Sendable, Hashable {
     /// The remote machine takes fingers as they are, as a touch screen of its own; `nil` when it
     /// does not.
     public var touch: TouchInput?
+    /// Magnify and rotate in the remote app at the hardware pointer.
+    public var trackpadGestures: Availability = .unavailable(.notSupportedByBackend)
 
     public init() {}
 
@@ -142,6 +144,7 @@ public struct SessionFeatures: Sendable, Hashable {
             canSelectPhysicalDisplays = limits.canSelectPhysicalDisplays
         }
         touch = capabilities.touch.value
+        trackpadGestures = Availability(capabilities.trackpadGestures)
     }
 }
 

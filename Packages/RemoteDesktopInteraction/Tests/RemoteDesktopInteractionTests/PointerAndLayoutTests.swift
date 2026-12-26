@@ -362,6 +362,77 @@ import Testing
         #expect(context.viewport.mode == .free)
     }
 
+    @Test(arguments: [false, true])
+    func aPinchOrTurnStopsMomentumBeforeTheGestureBegins(rotating: Bool) {
+        var pointer = PointerInterpreter()
+        pointer.configuration.forwardsGestures = true
+        var context = fittedContext()
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: 500))
+        _ = pointer.scroll(by: ViewVector(dx: 0, dy: 20), at: .zero, phase: .began, isPrecise: true, source: pan, time: 1, context: &context)
+        _ = pointer.scroll(by: .zero, at: .zero, phase: .ended, isPrecise: true, source: pan, time: 1.01, context: &context)
+        #expect(pointer.nextDeadline != nil)
+        let start = rotating
+            ? pointer.rotate(by: 0, at: .zero, phase: .began, context: &context)
+            : pointer.magnify(by: 1, at: .zero, phase: .began, context: &context)
+        guard case .scroll(let stop) = start.inputs.first, case .gesture(let gesture) = start.inputs.last else {
+            Issue.record("The scroll should stop before the gesture begins")
+            return
+        }
+        #expect(stop.momentumPhase == .cancelled && gesture.phase == .began)
+        #expect(pointer.nextDeadline == nil)
+    }
+
+    @Test func aTrackpadTurnStaysAtItsFirstPixelAndIncludesTheLastStep() {
+        var pointer = PointerInterpreter()
+        pointer.configuration.forwardsGestures = true
+        var context = zoomedContext()
+        let before = context.viewport
+        let start = ViewPoint(x: 100, y: 50)
+        let anchor = PixelPoint(x: 300, y: 200)
+        var log = pointer.rotate(by: -.pi / 4, at: start, phase: .began, context: &context)
+        #expect(!pointer.isIdle)
+        log += pointer.rotate(by: .pi / 2, at: .zero, phase: .ended, context: &context)
+        let gestures = log.inputs.compactMap { event -> GestureEvent? in
+            if case .gesture(let gesture) = event { gesture } else { nil }
+        }
+        #expect(gestures.map(\.kind) == [.rotate(45), .rotate(-90), .rotate(0)])
+        #expect(gestures.map(\.phase) == [.began, .changed, .ended])
+        #expect(gestures.allSatisfy { $0.position == anchor && $0.display == testDisplay && $0.layoutGeneration == 7 })
+        #expect(context.viewport == before)
+        #expect(pointer.isIdle)
+    }
+
+    @Test func withdrawingGestureSupportCancelsAPinchWithoutTurningItIntoLocalZoom() {
+        var pointer = PointerInterpreter()
+        pointer.configuration.forwardsGestures = true
+        var context = fittedContext()
+        let before = context.viewport
+        let point = ViewPoint(x: 100, y: 50)
+        _ = pointer.magnify(by: 1.1, at: point, phase: .began, context: &context)
+        pointer.configuration.forwardsGestures = false
+        let stopped = pointer.magnify(by: 2, at: point, phase: .changed, context: &context)
+        let cancel = GestureEvent(kind: .magnify(0), phase: .cancelled, display: testDisplay, position: PixelPoint(x: 200, y: 100), layoutGeneration: 7)
+        #expect(stopped.inputs == [.gesture(cancel)])
+        #expect(pointer.magnify(by: 1.5, at: point, phase: .ended, context: &context).isEmpty)
+        #expect(context.viewport == before)
+        #expect(pointer.isIdle)
+    }
+
+    @Test func aPinchStartedWithoutATargetStaysLocalWhenOneAppears() {
+        var pointer = PointerInterpreter()
+        pointer.configuration.forwardsGestures = true
+        var context = fittedContext()
+        context.target = nil
+        let before = context.viewport.scale
+        var log = pointer.magnify(by: 1, at: .zero, phase: .began, context: &context)
+        context.target = testTarget
+        log += pointer.magnify(by: 2, at: .zero, phase: .changed, context: &context)
+        log += pointer.magnify(by: 1, at: .zero, phase: .ended, context: &context)
+        #expect(log.inputs.isEmpty)
+        #expect(context.viewport.scale == before * 2)
+        #expect(pointer.isIdle)
+    }
+
     @Test func thePencilIsAPointerThatPressesWhileItTouches() {
         var pointer = PointerInterpreter()
         var context = fittedContext()

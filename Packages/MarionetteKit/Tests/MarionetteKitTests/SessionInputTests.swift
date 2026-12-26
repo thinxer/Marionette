@@ -161,10 +161,62 @@ import Testing
         #expect(scrolls.first?.phase == .began)
         #expect(scrolls.last?.phase == .ended)
         #expect(scrolls.contains { $0.deltaY != 0 })
+        model.disconnect()
+    }
 
+    @Test(arguments: [0, 5], [InputMode.touch, .trackpad])
+    func aHardwarePinchMagnifiesTheRemoteAppWithOrWithoutATouchScreen(contacts: Int, mode: InputMode) async throws {
+        var scenario = fastScenario()
+        scenario.touchContacts = contacts
+        let fixture = try Fixture([scenario])
+        let model = try await fixture.connectedModel()
+        model.setInputMode(mode)
+        let session = fixture.backend.sessions[0]
+        let before = model.uiState.viewport
+        let point = ViewPoint(x: 100, y: 75)
+        model.pointerMagnified(by: 1.5, at: point, phase: .began)
+        model.pointerMagnified(by: 0.75, at: point, phase: .changed)
+        model.pointerMagnified(by: 1, at: point, phase: .ended)
+        let gestures = session.receivedInput.compactMap(\.gesture)
+        #expect(gestures.map(\.kind) == [.magnify(0.5), .magnify(-0.25), .magnify(0)])
+        #expect(gestures.map(\.phase) == [.began, .changed, .ended])
+        #expect(gestures.allSatisfy { $0.position == PixelPoint(x: 160, y: 80) })
+        #expect(session.receivedInput.compactMap(\.touch).isEmpty)
+        #expect(model.uiState.viewport == before)
+        model.disconnect()
+    }
+
+    @Test func losingFocusCancelsHardwareRotationAndIgnoresTheRestOfTheTurn() async throws {
+        let fixture = try Fixture([fastScenario(.standard)])
+        let model = try await fixture.connectedModel()
+        let session = fixture.backend.sessions[0]
+        let before = model.uiState.viewport
+        let point = ViewPoint(x: 200, y: 150)
+        model.pointerRotated(by: 0, at: point, phase: .began)
+        model.pointerRotated(by: .pi / 2, at: point, phase: .changed)
+        model.sceneDidResignActive()
+        model.pointerRotated(by: .pi / 4, at: point, phase: .changed)
+        model.pointerRotated(by: 0, at: point, phase: .ended)
+        let gestures = session.receivedInput.compactMap(\.gesture)
+        #expect(gestures.map(\.kind) == [.rotate(0), .rotate(-90), .rotate(0)])
+        #expect(gestures.map(\.phase) == [.began, .changed, .cancelled])
+        #expect(model.uiState.viewport == before)
+        model.disconnect()
+    }
+
+    @Test func aHardwarePinchOverVNCZoomsTheView() async throws {
+        let fixture = try Fixture([fastScenario(.genericVNC)])
+        let model = try await fixture.connectedModel()
+        let session = fixture.backend.sessions[0]
         let before = model.uiState.viewport.scale
         let count = session.receivedInput.count
-        model.pointerMagnified(by: 1.5, at: ViewPoint(x: 200, y: 150))
+        let point = ViewPoint(x: 200, y: 150)
+        model.pointerRotated(by: .pi / 2, at: point, phase: .began)
+        model.pointerRotated(by: 0, at: point, phase: .ended)
+        #expect(model.uiState.viewport.scale == before)
+        model.pointerMagnified(by: 1, at: point, phase: .began)
+        model.pointerMagnified(by: 1.5, at: point, phase: .changed)
+        model.pointerMagnified(by: 1, at: point, phase: .ended)
         #expect(model.uiState.viewport.scale > before)
         #expect(session.receivedInput.count == count, "zooming the view sends nothing")
         model.disconnect()

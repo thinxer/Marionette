@@ -14,7 +14,7 @@ public import RemoteDesktopCore
 /// - The remote machine's idea of the buttons always equals ``heldButtons``.
 /// - ``heldButtons`` is empty after `setButtons([])`, after ``cancel(context:)`` and whenever a call
 ///   found `context.target == nil`.
-/// - Each scroll or momentum `began` is followed by exactly one `ended` or `cancelled`.
+/// - Each scroll, momentum, magnify or rotate `began` is followed by exactly one `ended` or `cancelled`.
 /// - With `context.target == nil` nothing new is sent, but anything already held is still released.
 public struct PointerInterpreter: Sendable, Hashable {
     public var configuration: GestureConfiguration
@@ -52,6 +52,23 @@ public struct PointerInterpreter: Sendable, Hashable {
     private var activeScroll: ActiveScroll?
     private var momentum = ScrollMomentum(curve: .physicalTrackpad)
 
+    private enum Transform: Sendable, Hashable {
+        case pinch, rotation
+
+        func kind(_ delta: Double) -> GestureEvent.Kind {
+            self == .pinch ? .magnify(delta) : .rotate(delta)
+        }
+    }
+
+    /// A pinch stays local or remote from beginning to end. The two recognisers are exclusive.
+    private struct ActiveTransform: Sendable, Hashable {
+        var type: Transform
+        /// The event that ends the gesture at its original position, or `nil` for a local zoom.
+        var remote: GestureEvent?
+    }
+
+    private var activeTransform: ActiveTransform?
+
     private struct Pencil: Sendable, Hashable {
         var id: Int
         /// Whether the tip's press reached the remote machine and is still held.
@@ -64,9 +81,9 @@ public struct PointerInterpreter: Sendable, Hashable {
         self.configuration = configuration
     }
 
-    /// No button is held, no scroll is in progress and the pencil is not touching.
+    /// No button is held, no gesture is in progress and the pencil is not touching.
     public var isIdle: Bool {
-        heldButtons.isEmpty && activeScroll == nil && !momentum.isActive && pencil == nil
+        heldButtons.isEmpty && activeScroll == nil && !momentum.isActive && activeTransform == nil && pencil == nil
     }
 
     // MARK: Entry points
@@ -213,19 +230,77 @@ public struct PointerInterpreter: Sendable, Hashable {
         return out
     }
 
-    /// A trackpad pinch stops scrolling and zooms the viewport around `location`.
-    /// Call `context.viewport.settle()` when the pinch ends to snap back to fit.
+    /// A trackpad pinch, as a scale factor since the previous step. Zooms the view when the
+    /// remote machine cannot take gestures. A source without phases gives one complete step.
     public mutating func magnify(
         by factor: Double,
         at location: ViewPoint,
+        phase: ScrollEvent.Phase = .none,
         context: inout InteractionContext
     ) -> [InteractionEffect] {
-        guard location.x.isFinite, location.y.isFinite else { return [] }
-        var out = cancelScroll(context: context)
-        let before = context.viewport
-        context.viewport.zoom(by: factor, around: location)
-        if context.viewport != before { out.append(.viewportChanged) }
+        let delta = factor.isFinite && factor > 0 ? factor - 1 : 0
+        return transform(.pinch, delta: delta, at: location, phase: phase, context: &context)
+    }
+
+    /// A trackpad turn in clockwise radians since the previous step. The Mac takes
+    /// counter-clockwise degrees.
+    public mutating func rotate(
+        by radians: Double,
+        at location: ViewPoint,
+        phase: ScrollEvent.Phase,
+        context: inout InteractionContext
+    ) -> [InteractionEffect] {
+        let degrees = -radians * 180 / .pi
+        return transform(.rotation, delta: degrees.isFinite ? degrees : 0, at: location, phase: phase, context: &context)
+    }
+
+    private mutating func transform(
+        _ type: Transform, delta: Double, at location: ViewPoint, phase: ScrollEvent.Phase, context: inout InteractionContext
+    ) -> [InteractionEffect] {
+        var out: [InteractionEffect] = []
+        let starts = phase == .began || phase == .none
+        let ends = phase == .ended || phase == .none
+        if starts {
+            out += cancelScroll(context: context)
+            out += cancelTransform()
+            if configuration.forwardsGestures, let target = context.target {
+                let anchor = position(for: location, target, context)
+                arrive(at: anchor, target, &context, &out)
+                let end = GestureEvent(kind: type.kind(0), phase: .ended, display: target.display, position: anchor, layoutGeneration: target.layoutGeneration)
+                activeTransform = ActiveTransform(type: type, remote: end)
+            } else if type == .pinch {
+                activeTransform = ActiveTransform(type: type, remote: nil)
+            }
+        }
+        // After a cancellation (for example, losing focus) ignore the rest of that gesture.
+        guard let active = activeTransform, active.type == type else { return out }
+        if phase == .cancelled { return cancelTransform() }
+        if let end = active.remote {
+            guard configuration.forwardsGestures, let target = context.target,
+                  target.display == end.display, target.layoutGeneration == end.layoutGeneration
+            else { return cancelTransform() }
+            if starts || delta != 0 {
+                var step = end
+                step.phase = starts ? .began : .changed
+                step.kind = type.kind(delta)
+                out.append(.input(.gesture(step)))
+            }
+            if ends { out.append(.input(.gesture(end))) }
+        } else if delta != 0, location.x.isFinite, location.y.isFinite {
+            let before = context.viewport
+            context.viewport.zoom(by: 1 + delta, around: location)
+            if context.viewport != before { out.append(.viewportChanged) }
+        }
+        if ends { activeTransform = nil }
         return out
+    }
+
+    /// Stops just the trackpad pinch or rotation, leaving held buttons and scrolling alone.
+    public mutating func cancelTransform() -> [InteractionEffect] {
+        defer { activeTransform = nil }
+        guard var event = activeTransform?.remote else { return [] }
+        event.phase = .cancelled
+        return [.input(.gesture(event))]
     }
 
     /// The tip of an Apple Pencil. `began` moves the pointer there and presses the primary button,
@@ -285,12 +360,13 @@ public struct PointerInterpreter: Sendable, Hashable {
         return out
     }
 
-    /// Abandons whatever is in progress: ends a scroll with `.cancelled`, releases every held button
+    /// Abandons whatever is in progress: cancels gestures, releases every held button
     /// with one pointer event at the pointer's position, and forgets the pencil. Afterwards the
     /// interpreter is as new; a button that is still physically down is pressed again by the next
     /// ``setButtons(_:at:context:)`` that names it.
     public mutating func cancel(context: inout InteractionContext) -> [InteractionEffect] {
         var out = cancelScroll(context: context)
+        out += cancelTransform()
         releaseButtons(&context, &out)
         suppressed = []
         pencil = nil
@@ -367,6 +443,7 @@ public struct PointerInterpreter: Sendable, Hashable {
     /// There is nothing to aim at: nothing new may be pressed, and nothing may stay pressed.
     private mutating func loseTarget(_ context: inout InteractionContext, _ out: inout [InteractionEffect]) {
         out += cancelScroll(context: context)
+        out += cancelTransform()
         suppressed.formUnion(heldButtons)
         if pencil != nil { pencil?.isPressing = false }
         releaseButtons(&context, &out)

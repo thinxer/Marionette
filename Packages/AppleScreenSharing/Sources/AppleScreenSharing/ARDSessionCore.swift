@@ -1351,6 +1351,7 @@ final class ARDSessionCore: Sendable, InputSink {
                 ? .available(ARDControl(core: self))
                 : .unavailable(.notPermitted)
             shared.capabilities.curtain = curtainCapability(for: shared)
+            shared.capabilities.trackpadGestures = trackpadGestureCapability(for: shared)
             shared.capabilities.touch = touchCapability(for: shared)
             // Touches stop being sent here, so fingers still down are let go now.
             let release = shared.capabilities.touch.isAvailable ? [] : releaseTouches(&shared)
@@ -1401,6 +1402,13 @@ final class ARDSessionCore: Sendable, InputSink {
         guard let update else { return }
         deliverInput(update.release)
         events.send(.capabilitiesChanged(update.capabilities))
+    }
+
+    /// Trackpad gestures use the same message as scrolling, even in a session off the console.
+    func trackpadGestureCapability(for shared: Shared) -> Capability<Void> {
+        guard serverInit.acceptedMessages?.contains(ClientMessageType.event2) == true else { return .unavailable(.notSupportedByServer) }
+        guard !shared.isControlRefused, serverInit.flags?.contains(.observeOnly) != true else { return .unavailable(.notPermitted) }
+        return .available(())
     }
 
     /// Touches, where the Mac takes them (macOS 27.3 and later lists ``ClientMessageType/hidReport``).

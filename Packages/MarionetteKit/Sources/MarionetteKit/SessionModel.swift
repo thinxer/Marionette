@@ -708,6 +708,10 @@ public final class SessionModel: Identifiable {
     }
 
     private func setFeatures(_ newFeatures: SessionFeatures) {
+        if newFeatures.trackpadGestures != features.trackpadGestures {
+            if features.trackpadGestures.isAvailable { cancelPointerTransform() }
+            pointerInterpreter.configuration.forwardsGestures = newFeatures.trackpadGestures.isAvailable
+        }
         if newFeatures.touch != features.touch {
             // Fingers down when the remote machine starts or stops taking touches are let go; the
             // next ones go to the interpreter that fits.
@@ -718,6 +722,7 @@ public final class SessionModel: Identifiable {
     }
 
     private func apply(layout newLayout: DesktopLayout, restartRenderer: Bool) {
+        if newLayout.generation != layout.generation { cancelPointerTransform() }
         let previous = selectedDisplay
         layout = newLayout
         var restart = restartRenderer
@@ -2005,9 +2010,18 @@ public final class SessionModel: Identifiable {
         interact(relative: false) { pointerInterpreter.cancelScroll(context: $0) }
     }
 
-    /// A trackpad pinch stops any scroll and zooms the view.
-    public func pointerMagnified(by factor: Double, at location: ViewPoint) {
-        interact(relative: false) { pointerInterpreter.magnify(by: factor, at: location, context: &$0) }
+    /// A hardware trackpad pinch zooms the remote app where supported, otherwise this view.
+    public func pointerMagnified(by factor: Double, at location: ViewPoint, phase: ScrollEvent.Phase = .none) {
+        interact(relative: false) { pointerInterpreter.magnify(by: factor, at: location, phase: phase, context: &$0) }
+    }
+
+    /// A hardware trackpad turn, in clockwise radians since the last step.
+    public func pointerRotated(by radians: Double, at location: ViewPoint, phase: ScrollEvent.Phase) {
+        interact(relative: false) { pointerInterpreter.rotate(by: radians, at: location, phase: phase, context: &$0) }
+    }
+
+    private func cancelPointerTransform() {
+        interact(relative: false) { _ in pointerInterpreter.cancelTransform() }
     }
 
     /// One Apple Pencil sample: the tip is the pointer, touching is the primary button.
