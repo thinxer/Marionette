@@ -72,10 +72,7 @@ struct GestureEngine: Sendable, Hashable {
         var scrollPosition = PixelPoint.zero
         /// The target `began` was sent to; `nil` until a scroll event has actually gone out.
         var scrollTarget: PointerTarget?
-        /// Centroid velocity, view points per second, smoothed.
-        var velocity = ViewVector.zero
-        var velocityTime: Double
-        var velocityCentroid: ViewPoint
+        var velocity: ScrollVelocity
         var lastMoveTime: Double
         /// From the first finger to the second, at the last update; for measuring rotation.
         var lastVector: ViewVector
@@ -147,7 +144,7 @@ struct GestureEngine: Sendable, Hashable {
     private var touches: [Int: ViewPoint] = [:]
     private var state = State.idle
     private var lastTap: Tap?
-    private var momentum: ScrollMomentum?
+    private var momentum = ScrollMomentum()
     private var pendingSecondaryClick: PendingSecondaryClick?
     /// The target the held buttons were pressed on, so they can be released even if it goes away.
     private var pressTarget: PointerTarget?
@@ -194,7 +191,7 @@ struct GestureEngine: Sendable, Hashable {
         var out: [InteractionEffect] = []
         recogniseLongPress(at: time, &context, &out)
         autoPan(at: time, &context, &out)
-        coast(at: time, &context, &out)
+        momentum.advance(to: time, context: context, into: &out)
         if let pending = pendingSecondaryClick, time >= pending.tapTime + configuration.doubleTapInterval {
             firePendingSecondaryClick(&context, &out)
         }
@@ -213,8 +210,8 @@ struct GestureEngine: Sendable, Hashable {
         if case .dragging(let drag) = state, drag.autoPans {
             deadline = min(deadline ?? .infinity, drag.lastTick + Self.tickInterval)
         }
-        if let momentum {
-            deadline = min(deadline ?? .infinity, momentum.nextDeadline)
+        if let coast = momentum.nextDeadline {
+            deadline = min(deadline ?? .infinity, coast)
         }
         if let pending = pendingSecondaryClick {
             deadline = min(deadline ?? .infinity, pending.tapTime + configuration.doubleTapInterval)
@@ -225,15 +222,20 @@ struct GestureEngine: Sendable, Hashable {
     mutating func cancel(context: inout InteractionContext) -> [InteractionEffect] {
         var out: [InteractionEffect] = []
         abandon(&context, &out)
-        stopMomentum(&context, &out)
+        momentum.cancel(context: context, into: &out)
         pendingSecondaryClick = nil
         touches.removeAll()
         state = .idle
         return out
     }
 
+    var isScrolling: Bool {
+        if case .twoFinger(let gesture) = state, gesture.scrollTarget != nil { return true }
+        return momentum.isActive
+    }
+
     var isIdle: Bool {
-        state == .idle && momentum == nil && touches.isEmpty && pendingSecondaryClick == nil
+        state == .idle && !momentum.isActive && touches.isEmpty && pendingSecondaryClick == nil
     }
 
     // MARK: Touch phases
@@ -244,7 +246,7 @@ struct GestureEngine: Sendable, Hashable {
             moved(sample, &context, &out)
             return
         }
-        stopMomentum(&context, &out)
+        momentum.cancel(context: context, into: &out)
         touches[sample.id] = sample.location
 
         switch state {
@@ -616,8 +618,7 @@ struct GestureEngine: Sendable, Hashable {
                 startSpacing: spacing,
                 lastCentroid: centroid,
                 lastSpacing: spacing,
-                velocityTime: time,
-                velocityCentroid: centroid,
+                velocity: ScrollVelocity(at: time),
                 lastMoveTime: time,
                 lastVector: b - a,
                 followsTwoFingerTap: pendingSecondaryClick.map { time - $0.tapTime <= configuration.doubleTapInterval } ?? false
@@ -627,11 +628,6 @@ struct GestureEngine: Sendable, Hashable {
 
     private static func progress(_ value: Double, towards threshold: Double) -> Double {
         threshold > 0 ? value / threshold : (value > 0 ? .infinity : 0)
-    }
-
-    /// Remote pixels scrolled per view point of finger travel, signed.
-    private func scrollFactor(_ context: InteractionContext) -> Double {
-        (configuration.naturalScrolling ? 1 : -1) * configuration.scrollSpeed / context.viewport.scale
     }
 
     private mutating func flushTwoFinger(_ context: inout InteractionContext, _ out: inout [InteractionEffect]) {
@@ -690,17 +686,11 @@ struct GestureEngine: Sendable, Hashable {
         let delta = centroid - gesture.lastCentroid
         switch gesture.latch {
         case .undecided:
-            break
+            gesture.velocity.accumulate(delta)
         case .scroll:
-            let factor = scrollFactor(context)
-            sendScroll(&gesture, deltaX: delta.dx * factor, deltaY: delta.dy * factor, &context, &out)
-            let elapsed = time - gesture.velocityTime
-            if elapsed >= 0.004 {
-                let instant = (centroid - gesture.velocityCentroid) * (1 / elapsed)
-                gesture.velocity = gesture.velocity == .zero ? instant : gesture.velocity * 0.3 + instant * 0.7
-                gesture.velocityTime = time
-                gesture.velocityCentroid = centroid
-            }
+            let factor = configuration.scrollFactor(in: context)
+            sendScroll(&gesture, delta: delta * factor, &context, &out)
+            gesture.velocity.moved(by: delta, at: time)
         case .zoom:
             let before = context.viewport
             let factor = gesture.lastSpacing > 1 && spacing > 1 ? spacing / gesture.lastSpacing : 1
@@ -730,8 +720,7 @@ struct GestureEngine: Sendable, Hashable {
 
     private mutating func sendScroll(
         _ gesture: inout TwoFinger,
-        deltaX: Double,
-        deltaY: Double,
+        delta: ViewVector,
         _ context: inout InteractionContext,
         _ out: inout [InteractionEffect]
     ) {
@@ -745,35 +734,11 @@ struct GestureEngine: Sendable, Hashable {
             gesture.scrollPosition = target.clamp(style == .touch ? gesture.scrollPosition : context.pointer)
             phase = .began
         } else {
-            guard deltaX != 0 || deltaY != 0 else { return }
+            guard delta != .zero else { return }
             phase = .changed
         }
         gesture.scrollTarget = target
-        out.append(scroll(target, gesture.scrollPosition, deltaX, deltaY, phase: phase, context))
-    }
-
-    private func scroll(
-        _ target: PointerTarget,
-        _ position: PixelPoint,
-        _ deltaX: Double,
-        _ deltaY: Double,
-        phase: ScrollEvent.Phase,
-        _ context: InteractionContext
-    ) -> InteractionEffect {
-        .input(
-            .scroll(
-                ScrollEvent(
-                    display: target.display,
-                    position: position,
-                    deltaX: deltaX,
-                    deltaY: deltaY,
-                    isPrecise: true,
-                    phase: phase,
-                    modifiers: context.modifiers,
-                    layoutGeneration: target.layoutGeneration
-                )
-            )
-        )
+        out.append(target.scroll(at: gesture.scrollPosition, by: delta, phase: phase, modifiers: context.modifiers))
     }
 
     /// One of the two fingers lifted.
@@ -894,27 +859,13 @@ struct GestureEngine: Sendable, Hashable {
         // Nothing was sent (no target), so there is nothing to end.
         guard let began = gesture.scrollTarget else { return }
         let target = context.target ?? began
-        out.append(scroll(target, gesture.scrollPosition, 0, 0, phase: phase, context))
-
-        guard phase == .ended, configuration.momentum, time - gesture.lastMoveTime <= ScrollMomentum.maximumPause else { return }
-        momentum = ScrollMomentum(
-            velocity: gesture.velocity, factor: scrollFactor(context), position: gesture.scrollPosition, target: target, time: time
-        )
-        if let momentum { out.append(momentum.began(context)) }
-    }
-
-    // MARK: Momentum
-
-    private mutating func coast(at time: Double, _ context: inout InteractionContext, _ out: inout [InteractionEffect]) {
-        guard let step = momentum?.advance(to: time, context) else { return }
-        out += step.effects
-        if step.isOver { momentum = nil }
-    }
-
-    private mutating func stopMomentum(_ context: inout InteractionContext, _ out: inout [InteractionEffect]) {
-        guard let coasting = momentum else { return }
-        momentum = nil
-        out.append(coasting.cancelled(context))
+        out.append(target.scroll(at: gesture.scrollPosition, phase: phase, modifiers: context.modifiers))
+        if phase == .ended {
+            momentum.start(
+                velocity: gesture.velocity.value, lastMove: gesture.lastMoveTime, at: time,
+                position: gesture.scrollPosition, configuration: configuration, context: context, into: &out
+            )
+        }
     }
 
     // MARK: Pointer output

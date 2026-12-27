@@ -113,6 +113,19 @@ final class SessionFlowTests: XCTestCase {
         app.buttons["computer-Studio Mac"].waitToExist()
     }
 
+    /// A pan and the two momentum phase boundaries alone account for three events.
+    @MainActor
+    func testTrackpadScrollingContinuesAfterLift() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "XCUITest can send pointer events only on iPad")
+        let app = XCUIApplication.marionette()
+        app.buttons["computer-Studio Mac"].waitToExist().tap()
+        XCTAssertTrue(app.waitForRemoteDisplay(containing: "High Performance"))
+        app.remoteDisplay.scroll(byDeltaX: 0, deltaY: -250)
+        let coasting = NSPredicate(format: "value MATCHES %@", ".*, ([4-9]|[1-9][0-9]+) scrolls, .*")
+        let expectation = XCTNSPredicateExpectation(predicate: coasting, object: app.remoteDisplay)
+        XCTAssertEqual(XCTWaiter().wait(for: [expectation], timeout: 5), .completed, app.remoteDisplay.value as? String ?? "")
+    }
+
     /// A display fitted to an HDR screen is HDR, and the More menu says so under the connection.
     /// The Studio Mac shows the Mac's own displays, which are never HDR, until it fits this device.
     @MainActor

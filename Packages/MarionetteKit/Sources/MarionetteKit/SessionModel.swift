@@ -1750,9 +1750,10 @@ public final class SessionModel: Identifiable {
             let effects = deckTouches.admit(samples, tapSlop: inputPreferences.gestureConfiguration.tapSlop, hitTested: hitTested)
             if samples.contains(where: { $0.phase == .began }) { screenTouched() }
             apply(effects)
-            return
+        } else {
+            runTouches(samples, on: surface)
         }
-        runTouches(samples, on: surface)
+        scheduleTimer()
     }
 
     /// Carries out what the deck's touches came to: keys for the remote machine, touches for the
@@ -1769,17 +1770,23 @@ public final class SessionModel: Identifiable {
         }
         if uiState.deckTrackpadGrowth != deckTouches.growth { uiState.deckTrackpadGrowth = deckTouches.growth }
         if uiState.deckPressedKeys != deckTouches.pressedKeys { uiState.deckPressedKeys = deckTouches.pressedKeys }
-        scheduleTimer()
     }
 
     private func runTouches(_ samples: [TouchSample], on surface: TouchSurface) {
         if samples.contains(where: { $0.phase == .began }) {
             screenTouched()
-            interact(relative: false) { pointerInterpreter.stopScrolling(context: &$0) }
+            cancelPointerScroll()
         }
         // Touches the system took away let go of a held button, but not by the person's choice.
         if samples.contains(where: { $0.phase == .cancelled }) { fileDrags.inputWillBeReleased(everything: false) }
-        run(on: surface) { interpreter, context in interpreter.handle(samples, context: &context) }
+        run(on: surface) { interpreter, context in
+            let effects = interpreter.handle(samples, context: &context)
+            // Fingers already resting on the screen can start a scroll during a physical flick.
+            for case .input(.scroll(let scroll)) in effects where scroll.phase == .began {
+                return pointerInterpreter.cancelScroll(context: context) + effects
+            }
+            return effects
+        }
     }
 
     /// What the deck under the finger shows: where its keys are and which parts of its surface beside
@@ -1805,8 +1812,8 @@ public final class SessionModel: Identifiable {
 
     /// Abandons gestures in progress, releasing any button they hold.
     public func cancelGestures() {
+        cancelPointerScroll()
         fileDrags.inputWillBeReleased(everything: false)
-        interact(relative: false) { pointerInterpreter.stopScrolling(context: &$0) }
         let keyUps = deckTouches.reset()
         for case .keyUp(let key) in keyUps { keyUp(key.key) }
         if uiState.deckTrackpadGrowth != 0 { uiState.deckTrackpadGrowth = 0 }
@@ -1814,6 +1821,7 @@ public final class SessionModel: Identifiable {
         for surface in [TouchSurface.stage, .deck] {
             run(on: surface) { interpreter, context in interpreter.cancel(context: &context) }
         }
+        scheduleTimer()
     }
 
     private func run(
@@ -1849,7 +1857,6 @@ public final class SessionModel: Identifiable {
                 return body(&interpreter, &context)
             }
         }
-        scheduleTimer()
     }
 
     /// Runs one interpreter step against the current viewport, pointer and target, then carries out
@@ -1964,21 +1971,41 @@ public final class SessionModel: Identifiable {
         interact(relative: false) { pointerInterpreter.setButtons(buttons, at: location, context: &$0) }
     }
 
-    /// A step of a wheel or trackpad scroll. `delta` is in view points, and `velocity`, how fast the
-    /// fingers were when they lifted, in view points per second.
+    /// A trackpad scroll event can arrive before the pan moves. Only a simulated coast
+    /// has a deadline. Leave any active pan or native momentum to send its own end.
+    public func pointerScrollMayBegin() {
+        guard pointerInterpreter.nextDeadline != nil else { return }
+        cancelPointerScroll()
+        scheduleTimer()
+    }
+
+    /// A step of a wheel or trackpad scroll, in view points or, for a non-precise wheel, lines.
     public func pointerScrolled(
-        by delta: ViewVector, at location: ViewPoint, phase: ScrollEvent.Phase, isPrecise: Bool = true, velocity: ViewVector = .zero
+        by delta: ViewVector, at location: ViewPoint, phase: ScrollEvent.Phase, isPrecise: Bool = true,
+        source: PointerInterpreter.ScrollSource = .native(momentum: .none)
     ) {
-        let time = dependencies.clock.uptime
+        if phase == .began || phase == .changed || (phase == .none && source == .native(momentum: .none)) {
+            if touchInterpreter.isScrolling || stageTrackpad.isScrolling {
+                run(on: .stage) { interpreter, context in interpreter.cancel(context: &context) }
+            }
+            if deckTrackpad.isScrolling {
+                run(on: .deck) { interpreter, context in interpreter.cancel(context: &context) }
+            }
+        }
         interact(relative: false) {
             pointerInterpreter.scroll(
-                by: delta, at: location, phase: phase, isPrecise: isPrecise, velocity: velocity, time: time, context: &$0
+                by: delta, at: location, phase: phase, isPrecise: isPrecise,
+                source: source, time: dependencies.clock.uptime, context: &$0
             )
         }
         scheduleTimer()
     }
 
-    /// A trackpad pinch: zooms the view, sends nothing.
+    private func cancelPointerScroll() {
+        interact(relative: false) { pointerInterpreter.cancelScroll(context: $0) }
+    }
+
+    /// A trackpad pinch stops any scroll and zooms the view.
     public func pointerMagnified(by factor: Double, at location: ViewPoint) {
         interact(relative: false) { pointerInterpreter.magnify(by: factor, at: location, context: &$0) }
     }
@@ -1989,7 +2016,10 @@ public final class SessionModel: Identifiable {
     }
 
     private var nextGestureDeadline: Double? {
-        [pointerInterpreter.nextDeadline, touchInterpreter.nextDeadline, stageTrackpad.nextDeadline, deckTrackpad.nextDeadline, deckTouches.nextDeadline].compactMap(\.self).min()
+        [
+            touchInterpreter.nextDeadline, stageTrackpad.nextDeadline, deckTrackpad.nextDeadline,
+            deckTouches.nextDeadline, pointerInterpreter.nextDeadline,
+        ].compactMap(\.self).min()
     }
 
     private func scheduleTimer() {
@@ -2003,19 +2033,19 @@ public final class SessionModel: Identifiable {
             guard let self, !Task.isCancelled else { return }
             self.timerTask = nil
             let now = clock.uptime
+            if let due = self.pointerInterpreter.nextDeadline, due <= now {
+                self.interact(relative: false) { self.pointerInterpreter.advance(to: now, context: $0) }
+            }
             for surface in [TouchSurface.stage, .deck] {
                 self.run(on: surface) { interpreter, context in
                     guard let due = interpreter.nextDeadline, due <= now else { return [] }
                     return interpreter.advance(to: now, context: &context)
                 }
             }
-            if let due = self.pointerInterpreter.nextDeadline, due <= now {
-                self.interact(relative: false) { self.pointerInterpreter.advance(to: now, context: &$0) }
-                self.scheduleTimer()
-            }
             if let due = self.deckTouches.nextDeadline, due <= now {
                 self.apply(self.deckTouches.advance(to: now))
             }
+            self.scheduleTimer()
         }
     }
 

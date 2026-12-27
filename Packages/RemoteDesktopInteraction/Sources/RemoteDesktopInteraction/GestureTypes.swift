@@ -222,6 +222,9 @@ public struct TouchInterpreter: GestureInterpreter, Hashable {
         engine.cancel(context: &context)
     }
 
+    /// A scroll or its momentum still needs an end.
+    public var isScrolling: Bool { engine.isScrolling }
+
     public var isIdle: Bool { engine.isIdle }
 }
 
@@ -282,6 +285,9 @@ public struct TrackpadInterpreter: GestureInterpreter, Hashable {
     public mutating func cancel(context: inout InteractionContext) -> [InteractionEffect] {
         engine.cancel(context: &context)
     }
+
+    /// A scroll or its momentum still needs an end.
+    public var isScrolling: Bool { engine.isScrolling }
 
     public var isIdle: Bool { engine.isIdle }
 }

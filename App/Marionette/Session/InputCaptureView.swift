@@ -66,7 +66,7 @@ struct InputCapture: UIViewRepresentable {
     }
 }
 
-final class InputCaptureView: UIView, UIPointerInteractionDelegate {
+final class InputCaptureView: UIView, UIPointerInteractionDelegate, UIGestureRecognizerDelegate {
     weak var session: SessionModel? {
         didSet {
             guard session !== oldValue else { return }
@@ -260,11 +260,12 @@ final class InputCaptureView: UIView, UIPointerInteractionDelegate {
         addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:))))
         // The remote machine draws the pointer; ours would only sit on top of it.
         addInteraction(UIPointerInteraction(delegate: self))
-        // Wheel and two-finger trackpad scrolling arrive as pans that no finger on the screen can start.
-        for (types, action) in [(UIScrollTypeMask.continuous, #selector(scrolled(_:))), (.discrete, #selector(wheelTurned(_:)))] {
-            let scroll = UIPanGestureRecognizer(target: self, action: action)
-            scroll.allowedScrollTypesMask = types
+        // A pan reports both kinds in points. Only a continuous scroll can coast.
+        for type in [UIScrollTypeMask.continuous, .discrete] {
+            let scroll = UIPanGestureRecognizer(target: self, action: #selector(scrolled(_:)))
+            scroll.allowedScrollTypesMask = type
             scroll.allowedTouchTypes = []
+            if type == .continuous { scroll.delegate = self }
             addGestureRecognizer(scroll)
         }
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
@@ -281,17 +282,13 @@ final class InputCaptureView: UIView, UIPointerInteractionDelegate {
         session?.pointerMoved(to: ViewPoint(recognizer.location(in: self)))
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool {
+        // UIKit can deliver a scroll event without enough movement to begin a pan.
+        if event.type == .scroll { session?.pointerScrollMayBegin() }
+        return true
+    }
+
     @objc private func scrolled(_ recognizer: UIPanGestureRecognizer) {
-        // A pan ends as the fingers lift, where a scroll view would go on after a flick.
-        let velocity = recognizer.velocity(in: self)
-        scroll(recognizer, velocity: ViewVector(dx: velocity.x, dy: velocity.y))
-    }
-
-    @objc private func wheelTurned(_ recognizer: UIPanGestureRecognizer) {
-        scroll(recognizer, velocity: .zero)
-    }
-
-    private func scroll(_ recognizer: UIPanGestureRecognizer, velocity: ViewVector) {
         let phase: ScrollEvent.Phase
         switch recognizer.state {
         case .began: phase = .began
@@ -301,12 +298,15 @@ final class InputCaptureView: UIView, UIPointerInteractionDelegate {
         default: return
         }
         let translation = recognizer.translation(in: self)
+        let velocity = recognizer.velocity(in: self)
         recognizer.setTranslation(.zero, in: self)
         session?.pointerScrolled(
             by: ViewVector(dx: translation.x, dy: translation.y),
             at: ViewPoint(recognizer.location(in: self)),
             phase: phase,
-            velocity: velocity
+            source: recognizer.allowedScrollTypesMask == .continuous
+                ? .pan(velocity: ViewVector(dx: velocity.x, dy: velocity.y))
+                : .native(momentum: .none)
         )
     }
 

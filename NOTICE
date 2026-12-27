@@ -3,6 +3,14 @@ Copyright © 2026 Turing Software, LLC
 
 This product includes or builds on the following third-party work.
 
+Flutter — https://github.com/flutter/flutter
+  Copyright © 2014 The Flutter Authors. BSD 3-Clause License.
+  Velocity sample weights from MacOSScrollViewFlingVelocityTracker in RemoteDesktopInteraction.
+
+WebKit — https://github.com/WebKit/WebKit
+  Copyright © 2021 Apple Inc. BSD 2-Clause License.
+  Speed-dependent friction in RemoteDesktopInteraction follows MomentumEventDispatcher.
+
 libsrtp — https://github.com/cisco/libsrtp
   Copyright © 2001–2017 Cisco Systems, Inc. BSD 3-Clause License.
   Compiled from source in Packages/SwiftSRTP (git submodule, unmodified).

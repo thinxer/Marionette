@@ -14,7 +14,7 @@ public import RemoteDesktopCore
 /// - The remote machine's idea of the buttons always equals ``heldButtons``.
 /// - ``heldButtons`` is empty after `setButtons([])`, after ``cancel(context:)`` and whenever a call
 ///   found `context.target == nil`.
-/// - Every scroll `began` is followed by exactly one `ended` or `cancelled`; likewise for momentum.
+/// - Each scroll or momentum `began` is followed by exactly one `ended` or `cancelled`.
 /// - With `context.target == nil` nothing new is sent, but anything already held is still released.
 public struct PointerInterpreter: Sendable, Hashable {
     public var configuration: GestureConfiguration
@@ -30,15 +30,27 @@ public struct PointerInterpreter: Sendable, Hashable {
     /// The last pointer event this interpreter sent: what the remote machine was told.
     private var lastSent: PointerEvent?
 
+    /// A pan supplies velocity in view points per second. A source with its own inertia
+    /// supplies momentum phases instead, including `.none` while the fingers are down.
+    public enum ScrollSource: Sendable, Hashable {
+        case pan(velocity: ViewVector)
+        case native(momentum: ScrollEvent.Phase)
+
+        fileprivate var velocity: ViewVector {
+            if case .pan(let velocity) = self { return velocity }
+            return .zero
+        }
+    }
+
     private struct ActiveScroll: Sendable, Hashable {
         var target: PointerTarget
         var position: PixelPoint
         var isPrecise: Bool
+        var velocity: TrackpadVelocity
     }
 
     private var activeScroll: ActiveScroll?
-    private var momentum: ScrollMomentum?
-    private var lastScrollTime = 0.0
+    private var momentum = ScrollMomentum(curve: .physicalTrackpad)
 
     private struct Pencil: Sendable, Hashable {
         var id: Int
@@ -52,9 +64,9 @@ public struct PointerInterpreter: Sendable, Hashable {
         self.configuration = configuration
     }
 
-    /// No button is held, nothing scrolls and the pencil is not touching.
+    /// No button is held, no scroll is in progress and the pencil is not touching.
     public var isIdle: Bool {
-        heldButtons.isEmpty && activeScroll == nil && momentum == nil && pencil == nil
+        heldButtons.isEmpty && activeScroll == nil && !momentum.isActive && pencil == nil
     }
 
     // MARK: Entry points
@@ -81,7 +93,7 @@ public struct PointerInterpreter: Sendable, Hashable {
         context: inout InteractionContext
     ) -> [InteractionEffect] {
         var out: [InteractionEffect] = []
-        if !buttons.isEmpty { stopMomentum(context, &out) }
+        if !buttons.isEmpty { momentum.cancel(context: context, into: &out) }
         suppressed.formIntersection(buttons)
         guard let target = context.target else {
             loseTarget(&context, &out)
@@ -109,115 +121,111 @@ public struct PointerInterpreter: Sendable, Hashable {
     /// `.began` starts a scroll, a second `.began` cancels the first, and an end without a scroll in
     /// progress is ignored, so the phases that go out are always balanced.
     ///
-    /// - Parameters:
-    ///   - velocity: With `phase` `.ended`, how fast the fingers were when they lifted, in view
-    ///     points per second. After a flick the scroll goes on by ``advance(to:context:)``.
-    ///   - time: When this happened, on the clock of ``advance(to:context:)``.
+    /// Only a continuous pan without native inertia opts into coasting. Pass `time` in seconds
+    /// on the same monotonic clock as ``advance(to:context:)``.
     public mutating func scroll(
         by delta: ViewVector,
         at location: ViewPoint,
         phase: ScrollEvent.Phase,
         isPrecise: Bool,
-        velocity: ViewVector = .zero,
+        source: ScrollSource = .native(momentum: .none),
         time: Double = 0,
         context: inout InteractionContext
     ) -> [InteractionEffect] {
         var out: [InteractionEffect] = []
-        // Remote pixels scrolled per view point of finger travel, signed.
-        let factor = (configuration.naturalScrolling ? 1 : -1) * configuration.scrollSpeed / context.viewport.scale
-        if phase == .none || phase == .began { stopMomentum(context, &out) }
-        var deltaX = delta.dx.isFinite ? delta.dx : 0
-        var deltaY = delta.dy.isFinite ? delta.dy : 0
-        if isPrecise {
-            deltaX *= factor
-            deltaY *= factor
+        let movement = ViewVector(dx: delta.dx.isFinite ? delta.dx : 0, dy: delta.dy.isFinite ? delta.dy : 0)
+        guard let target = context.target else { return cancelScroll(context: context) }
+        let distance = isPrecise ? movement * configuration.scrollFactor(in: context) : movement
+        if let active = activeScroll, active.target != target {
+            endScroll(.cancelled, context, &out)
         }
-        let moves = deltaX != 0 || deltaY != 0
-        let rested = time - lastScrollTime
-        if moves { lastScrollTime = time }
+        if case .native(let step) = source, step != .none {
+            endScroll(.ended, context, &out)
+            let anchor = position(for: location, target, context)
+            momentum.receive(step, delta: distance, at: anchor, context: context, into: &out)
+            return out
+        }
 
         switch phase {
         case .none:
-            guard moves, let target = context.target else { break }
+            guard distance != .zero else { break }
+            momentum.cancel(context: context, into: &out)
             let position = position(for: location, target, context)
             arrive(at: position, target, &context, &out)
-            out.append(scrollEffect(target, position, deltaX, deltaY, isPrecise: isPrecise, phase: .none, context))
+            out.append(target.scroll(at: position, by: distance, isPrecise: isPrecise, modifiers: context.modifiers))
 
         case .began, .changed:
-            guard let target = context.target else { break }
-            if phase == .began {
-                endScroll(.cancelled, &context, &out)
-            }
+            momentum.cancel(context: context, into: &out)
+            if phase == .began { endScroll(.cancelled, context, &out) }
             if var active = activeScroll {
-                guard moves else { break }
-                active.target = target
-                active.position = target.clamp(active.position)
+                guard distance != .zero else { break }
                 active.isPrecise = isPrecise
+                active.velocity.moved(by: movement, reported: source.velocity, at: time)
                 activeScroll = active
-                out.append(scrollEffect(target, active.position, deltaX, deltaY, isPrecise: isPrecise, phase: .changed, context))
+                out.append(target.scroll(at: active.position, by: distance, isPrecise: isPrecise, phase: .changed, modifiers: context.modifiers))
             } else {
                 // Scrolling goes to whatever is under the pointer, so the pointer goes there first.
                 let position = position(for: location, target, context)
                 arrive(at: position, target, &context, &out)
-                activeScroll = ActiveScroll(target: target, position: position, isPrecise: isPrecise)
-                out.append(scrollEffect(target, position, deltaX, deltaY, isPrecise: isPrecise, phase: .began, context))
+                activeScroll = ActiveScroll(
+                    target: target, position: position, isPrecise: isPrecise,
+                    velocity: TrackpadVelocity(first: movement, reported: source.velocity, at: time)
+                )
+                out.append(target.scroll(at: position, by: distance, isPrecise: isPrecise, phase: .began, modifiers: context.modifiers))
             }
 
-        case .ended, .cancelled:
-            if moves, phase == .ended, let active = activeScroll, let target = context.target {
-                // The last step arrived together with the end; ends themselves carry no distance.
-                out.append(scrollEffect(target, target.clamp(active.position), deltaX, deltaY, isPrecise: isPrecise, phase: .changed, context))
+        case .cancelled:
+            out += cancelScroll(context: context)
+
+        case .ended:
+            guard var active = activeScroll else { break }
+            if distance != .zero {
+                // The last step arrived together with the end. Ends themselves carry no distance.
+                out.append(target.scroll(at: active.position, by: distance, isPrecise: isPrecise, phase: .changed, modifiers: context.modifiers))
+                active.velocity.moved(by: movement, reported: source.velocity, at: time)
             }
-            let ended = activeScroll
-            endScroll(phase, &context, &out)
-            if phase == .ended, isPrecise, configuration.momentum, moves || rested <= ScrollMomentum.maximumPause, let ended, let target = context.target {
-                momentum = ScrollMomentum(velocity: velocity, factor: factor, position: target.clamp(ended.position), target: target, time: time)
-                if let momentum { out.append(momentum.began(context)) }
-            }
+            endScroll(phase, context, &out)
+            guard isPrecise, active.isPrecise, case .pan(let velocity) = source else { break }
+            momentum.start(
+                velocity: active.velocity.release(reported: velocity),
+                lastMove: active.velocity.lastMove, at: time, position: active.position,
+                configuration: configuration, context: context, into: &out
+            )
         }
         return out
     }
 
-    /// When ``advance(to:context:)`` is next due; `nil` while nothing scrolls by itself.
-    public var nextDeadline: Double? { momentum?.nextDeadline }
+    /// The next momentum tick, in seconds on the clock used for pan events.
+    public var nextDeadline: Double? { momentum.nextDeadline }
 
-    /// Scrolls on after a flick.
-    public mutating func advance(to time: Double, context: inout InteractionContext) -> [InteractionEffect] {
-        guard context.target != nil else {
-            var out: [InteractionEffect] = []
-            stopMomentum(context, &out)
-            return out
-        }
-        guard let step = momentum?.advance(to: time, context) else { return [] }
-        if step.isOver { momentum = nil }
-        return step.effects
-    }
-
-    /// Something touched the screen: a scroll that goes on by itself stops there.
-    public mutating func stopScrolling(context: inout InteractionContext) -> [InteractionEffect] {
+    /// Advances a physical trackpad flick after the fingers lift.
+    public mutating func advance(to time: Double, context: InteractionContext) -> [InteractionEffect] {
         var out: [InteractionEffect] = []
-        stopMomentum(context, &out)
+        momentum.advance(to: time, context: context, into: &out)
         return out
     }
 
-    private mutating func stopMomentum(_ context: InteractionContext, _ out: inout [InteractionEffect]) {
-        guard let coasting = momentum else { return }
-        momentum = nil
-        out.append(coasting.cancelled(context))
+    /// Stops the scroll without releasing mouse buttons or the Pencil.
+    public mutating func cancelScroll(context: InteractionContext) -> [InteractionEffect] {
+        var out: [InteractionEffect] = []
+        endScroll(.cancelled, context, &out)
+        momentum.cancel(context: context, into: &out)
+        return out
     }
 
-    /// A magnify step (a pinch on a trackpad): zooms the viewport around `location`. Nothing is sent
-    /// to the remote machine. Call `context.viewport.settle()` when the pinch ends to snap back to
-    /// fit.
+    /// A trackpad pinch stops scrolling and zooms the viewport around `location`.
+    /// Call `context.viewport.settle()` when the pinch ends to snap back to fit.
     public mutating func magnify(
         by factor: Double,
         at location: ViewPoint,
         context: inout InteractionContext
     ) -> [InteractionEffect] {
         guard location.x.isFinite, location.y.isFinite else { return [] }
+        var out = cancelScroll(context: context)
         let before = context.viewport
         context.viewport.zoom(by: factor, around: location)
-        return context.viewport != before ? [.viewportChanged] : []
+        if context.viewport != before { out.append(.viewportChanged) }
+        return out
     }
 
     /// The tip of an Apple Pencil. `began` moves the pointer there and presses the primary button,
@@ -231,7 +239,7 @@ public struct PointerInterpreter: Sendable, Hashable {
 
         switch sample.phase {
         case .began where pencil == nil:
-            stopMomentum(context, &out)
+            momentum.cancel(context: context, into: &out)
             pencil = Pencil(id: sample.id, isPressing: false)
             guard let target = context.target else {
                 loseTarget(&context, &out)
@@ -282,9 +290,7 @@ public struct PointerInterpreter: Sendable, Hashable {
     /// interpreter is as new; a button that is still physically down is pressed again by the next
     /// ``setButtons(_:at:context:)`` that names it.
     public mutating func cancel(context: inout InteractionContext) -> [InteractionEffect] {
-        var out: [InteractionEffect] = []
-        endScroll(.cancelled, &context, &out)
-        stopMomentum(context, &out)
+        var out = cancelScroll(context: context)
         releaseButtons(&context, &out)
         suppressed = []
         pencil = nil
@@ -360,6 +366,7 @@ public struct PointerInterpreter: Sendable, Hashable {
 
     /// There is nothing to aim at: nothing new may be pressed, and nothing may stay pressed.
     private mutating func loseTarget(_ context: inout InteractionContext, _ out: inout [InteractionEffect]) {
+        out += cancelScroll(context: context)
         suppressed.formUnion(heldButtons)
         if pencil != nil { pencil?.isPressing = false }
         releaseButtons(&context, &out)
@@ -389,38 +396,12 @@ public struct PointerInterpreter: Sendable, Hashable {
 
     private mutating func endScroll(
         _ phase: ScrollEvent.Phase,
-        _ context: inout InteractionContext,
+        _ context: InteractionContext,
         _ out: inout [InteractionEffect]
     ) {
         guard let active = activeScroll else { return }
         activeScroll = nil
-        // Goes to the display the scroll began on when there is no target any more.
-        let target = context.target ?? active.target
-        out.append(scrollEffect(target, target.clamp(active.position), 0, 0, isPrecise: active.isPrecise, phase: phase, context))
-    }
-
-    private func scrollEffect(
-        _ target: PointerTarget,
-        _ position: PixelPoint,
-        _ deltaX: Double,
-        _ deltaY: Double,
-        isPrecise: Bool,
-        phase: ScrollEvent.Phase,
-        _ context: InteractionContext
-    ) -> InteractionEffect {
-        .input(
-            .scroll(
-                ScrollEvent(
-                    display: target.display,
-                    position: position,
-                    deltaX: deltaX,
-                    deltaY: deltaY,
-                    isPrecise: isPrecise,
-                    phase: phase,
-                    modifiers: context.modifiers,
-                    layoutGeneration: target.layoutGeneration
-                )
-            )
-        )
+        let target = active.target.forScrollEnd(in: context)
+        out.append(target.scroll(at: target.clamp(active.position), isPrecise: active.isPrecise, phase: phase, modifiers: context.modifiers))
     }
 }

@@ -127,8 +127,9 @@ import Testing
     @Test func aFlickOnATrackpadScrollsOnByItself() async throws {
         let fixture = try Fixture()
         let model = try await fixture.connectedModel()
-        model.pointerScrolled(by: ViewVector(dx: 0, dy: -20), at: ViewPoint(x: 100, y: 75), phase: .began)
-        model.pointerScrolled(by: .zero, at: ViewPoint(x: 100, y: 75), phase: .ended, velocity: ViewVector(dx: 0, dy: -200))
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: -200))
+        model.pointerScrolled(by: ViewVector(dx: 0, dy: -20), at: ViewPoint(x: 100, y: 75), phase: .began, source: pan)
+        model.pointerScrolled(by: .zero, at: ViewPoint(x: 100, y: 75), phase: .ended, source: pan)
         let session = fixture.backend.sessions[0]
         try await waitUntil { session.receivedInput.contains { if case .scroll(let scroll) = $0 { scroll.momentumPhase == .ended } else { false } } }
         model.disconnect()
@@ -167,6 +168,102 @@ import Testing
         #expect(model.uiState.viewport.scale > before)
         #expect(session.receivedInput.count == count, "zooming the view sends nothing")
         model.disconnect()
+    }
+
+    @Test func theGestureTimerCarriesAPhysicalTrackpadFlickUntilFocusIsLost() async throws {
+        let fixture = try Fixture()
+        let model = try await fixture.connectedModel()
+        defer { model.disconnect() }
+        let session = fixture.backend.sessions[0]
+        func scrolls() -> [ScrollEvent] {
+            session.receivedInput.compactMap { if case .scroll(let scroll) = $0 { scroll } else { nil } }
+        }
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: -600))
+        model.pointerScrolled(by: ViewVector(dx: 0, dy: -10), at: .zero, phase: .began, source: pan)
+        model.pointerScrolled(by: .zero, at: .zero, phase: .ended, source: pan)
+        try await waitUntil { scrolls().contains { $0.momentumPhase == .changed && $0.deltaY < 0 } }
+        model.sceneDidResignActive()
+        let events = scrolls()
+        #expect(events.prefix(3).map(\.phase) == [.began, .ended, .none])
+        #expect(events.filter { $0.momentumPhase == .began }.count == 1)
+        #expect(events.last?.momentumPhase == .cancelled)
+        #expect(session.receivedInput.last == .releaseAll)
+    }
+
+    @Test func aNewTrackpadContactStopsAFlickWithoutStartingAnotherScroll() async throws {
+        let fixture = try Fixture()
+        let model = try await fixture.connectedModel()
+        defer { model.disconnect() }
+        let session = fixture.backend.sessions[0]
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: -800))
+        model.pointerScrolled(by: ViewVector(dx: 0, dy: -80), at: .zero, phase: .began, source: pan)
+        model.pointerScrollMayBegin()
+        model.pointerScrolled(by: .zero, at: .zero, phase: .ended, source: pan)
+        model.pointerScrollMayBegin()
+        model.pointerScrollMayBegin()
+        let scrolls = session.receivedInput.compactMap { event -> ScrollEvent? in
+            if case .scroll(let scroll) = event { scroll } else { nil }
+        }
+        #expect(scrolls.map(\.phase) == [.began, .ended, .none, .none])
+        #expect(scrolls.map(\.momentumPhase) == [.none, .none, .began, .cancelled])
+        #expect(scrolls.last?.deltaY == 0)
+    }
+
+    @Test func aPossiblePanLeavesNativeMomentumToEndItself() async throws {
+        let fixture = try Fixture()
+        let model = try await fixture.connectedModel()
+        defer { model.disconnect() }
+        let session = fixture.backend.sessions[0]
+        for phase in [ScrollEvent.Phase.began, .changed, .ended] {
+            model.pointerScrollMayBegin()
+            model.pointerScrolled(by: .zero, at: .zero, phase: .none, source: .native(momentum: phase))
+        }
+        let phases = session.receivedInput.compactMap { event -> ScrollEvent.Phase? in
+            if case .scroll(let scroll) = event { scroll.momentumPhase } else { nil }
+        }
+        #expect(phases == [.began, .changed, .ended])
+    }
+
+    @Test(arguments: [TouchSample.Phase.began, .moved, .ended])
+    func switchingBetweenOnScreenAndPhysicalTrackpadsStopsThePreviousScroll(lastTouch: TouchSample.Phase) async throws {
+        let fixture = try Fixture()
+        let model = try await fixture.connectedModel()
+        defer { model.disconnect() }
+        model.setInputMode(.trackpad)
+        let session = fixture.backend.sessions[0]
+        let start = fixture.clock.uptime
+        func fingers(_ phase: TouchSample.Phase, _ y: Double, _ delay: Double) {
+            model.handleTouches([1, 2].map { id in
+                TouchSample(id: id, phase: phase, location: ViewPoint(x: Double(id * 50), y: y), timestamp: start + delay)
+            }, on: .stage)
+        }
+        fingers(.began, 50, 0)
+        if lastTouch != .began { fingers(.moved, 70, 0.02) }
+        if lastTouch == .ended { fingers(.ended, 70, 0.03) }
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: -500))
+        model.pointerScrolled(by: ViewVector(dx: 0, dy: -10), at: .zero, phase: .began, source: pan)
+        if lastTouch == .moved {
+            fingers(.ended, 70, 0.03)
+            let phases = session.receivedInput.compactMap { event -> ScrollEvent.Phase? in
+                if case .scroll(let step) = event { step.phase } else { nil }
+            }
+            #expect(phases == [.began, .cancelled, .began])
+            model.cancelGestures()
+            return
+        }
+        model.pointerScrolled(by: .zero, at: .zero, phase: .ended, source: pan)
+        if lastTouch == .began {
+            fingers(.moved, 70, 0.05)
+            fingers(.ended, 70, 0.06)
+            model.cancelGestures()
+        } else {
+            fingers(.began, 50, 0.05)
+        }
+        let momentum = session.receivedInput.compactMap { event -> ScrollEvent.Phase? in
+            guard case .scroll(let step) = event, step.momentumPhase != .none else { return nil }
+            return step.momentumPhase
+        }
+        #expect(momentum == [.began, .cancelled, .began, .cancelled])
     }
 
     @Test func thePencilClicksWhereItTouches() async throws {

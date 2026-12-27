@@ -50,23 +50,23 @@ import Testing
     /// Two fingers on a trackpad: scrolls, and lifts at `velocity`.
     private func flick(_ pointer: inout PointerInterpreter, velocity: Double, after pause: Double = 0.01, _ context: inout InteractionContext) -> [InteractionEffect] {
         let location = ViewPoint(x: 100, y: 100)
-        _ = pointer.scroll(by: ViewVector(dx: 0, dy: 10), at: location, phase: .began, isPrecise: true, time: 5, context: &context)
-        return pointer.scroll(
-            by: .zero, at: location, phase: .ended, isPrecise: true, velocity: ViewVector(dx: 0, dy: velocity), time: 5 + pause, context: &context
-        )
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: velocity))
+        _ = pointer.scroll(by: ViewVector(dx: 0, dy: 10), at: location, phase: .began, isPrecise: true, source: pan, time: 5, context: &context)
+        return pointer.scroll(by: .zero, at: location, phase: .ended, isPrecise: true, source: pan, time: 5 + pause, context: &context)
     }
 
     @Test func aFlickOnATrackpadScrollsOnAndComesToRest() throws {
         var pointer = PointerInterpreter()
         var context = fittedContext()
         let lift = flick(&pointer, velocity: 900, &context).scrolls
-        #expect(lift.map(\.phase) == [.ended, .none])
-        #expect(lift.last?.momentumPhase == .began)
-        var coast: [ScrollEvent] = []
-        while let due = pointer.nextDeadline, coast.count < 1000 { coast += pointer.advance(to: due, context: &context).scrolls }
-        #expect(coast.dropLast().allSatisfy { $0.momentumPhase == .changed && $0.deltaY > 0 && $0.position == PixelPoint(x: 200, y: 200) })
+        #expect(lift.first?.phase == .ended)
+        var coast = Array(lift.dropFirst())
+        while let due = pointer.nextDeadline, coast.count < 1000 { coast += pointer.advance(to: due, context: context).scrolls }
+        #expect(coast.first?.momentumPhase == .began)
+        #expect(coast.dropFirst().dropLast().allSatisfy { $0.momentumPhase == .changed && $0.deltaY > 0 && $0.position == PixelPoint(x: 200, y: 200) })
         #expect(coast.last?.momentumPhase == .ended)
-        #expect(zip(coast, coast.dropFirst()).allSatisfy { $0.deltaY >= $1.deltaY }, "it slows down")
+        let steps = coast.filter { $0.deltaY != 0 }
+        #expect(zip(steps, steps.dropFirst()).allSatisfy { $0.deltaY >= $1.deltaY }, "it slows down")
         #expect(pointer.isIdle)
     }
 
@@ -83,12 +83,15 @@ import Testing
         let location = ViewPoint(x: 100, y: 100)
         var clicking = PointerInterpreter()
         _ = flick(&clicking, velocity: 900, &context)
+        _ = clicking.advance(to: 5.03, context: context)
         #expect(clicking.setButtons(.primary, at: location, context: &context).scrolls.map(\.momentumPhase) == [.cancelled])
         var touched = PointerInterpreter()
         _ = flick(&touched, velocity: 900, &context)
-        #expect(touched.stopScrolling(context: &context).scrolls.map(\.momentumPhase) == [.cancelled])
+        _ = touched.advance(to: 5.03, context: context)
+        #expect(touched.cancelScroll(context: context).scrolls.map(\.momentumPhase) == [.cancelled])
         var scrolling = PointerInterpreter()
         _ = flick(&scrolling, velocity: 900, &context)
+        _ = scrolling.advance(to: 5.03, context: context)
         let again = scrolling.scroll(by: ViewVector(dx: 0, dy: 1), at: location, phase: .began, isPrecise: true, context: &context).scrolls
         #expect(again.map(\.momentumPhase) == [.cancelled, .none])
         #expect(scrolling.nextDeadline == nil)
@@ -123,6 +126,219 @@ import Testing
         pointer.configuration.naturalScrolling = false
         let reversed = pointer.scroll(by: ViewVector(dx: 0, dy: 10), at: ViewPoint(x: 100, y: 100), phase: .none, isPrecise: true, context: &context)
         #expect(reversed.scrolls.first?.deltaY == -20)
+    }
+
+    @Test func aPhysicalTrackpadFlickCoastsFromItsReleaseVelocityAtTheOriginalPosition() throws {
+        var pointer = PointerInterpreter()
+        var context = fittedContext()
+        context.modifiers = .leftShift
+        pointer.configuration.naturalScrolling = false
+        pointer.configuration.scrollSpeed = 1.5
+        let anchor = ViewPoint(x: 100, y: 50)
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 300, dy: -600))
+        _ = pointer.scroll(by: ViewVector(dx: 30, dy: -60), at: anchor, phase: .began, isPrecise: true, source: pan, time: 1, context: &context)
+        let lift = pointer.scroll(by: .zero, at: .zero, phase: .ended, isPrecise: true, source: pan, time: 1.01, context: &context)
+        #expect(lift.scrolls.map(\.phase) == [.ended, .none])
+        #expect(lift.scrolls.map(\.momentumPhase) == [.none, .began])
+        #expect(!pointer.isIdle)
+        _ = pointer.move(to: .zero, context: &context)
+        var coast: [ScrollEvent] = []
+        while let deadline = pointer.nextDeadline, coast.count < 200 {
+            coast += pointer.advance(to: deadline, context: context).scrolls
+        }
+        let first = try #require(coast.first)
+        #expect(first.deltaY > 28 && first.deltaY < 30)
+        #expect(first.deltaX == -first.deltaY / 2)
+        #expect(coast.allSatisfy { $0.position == PixelPoint(x: 200, y: 100) && $0.phase == .none && $0.isPrecise && $0.modifiers == .leftShift })
+        #expect(coast.dropLast().allSatisfy { $0.momentumPhase == .changed })
+        #expect(zip(coast, coast.dropFirst()).allSatisfy { $0.deltaY > $1.deltaY })
+        #expect(coast.last?.momentumPhase == .ended)
+        #expect(pointer.isIdle && pointer.nextDeadline == nil)
+    }
+
+    @Test func aPanWithoutReleaseVelocityUsesRecentMovementAndStopsForTheNextScroll() {
+        var pointer = PointerInterpreter()
+        var context = fittedContext()
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: .zero)
+        func step(_ phase: ScrollEvent.Phase, _ dy: Double, _ time: Double) -> [ScrollEvent] {
+            pointer.scroll(by: ViewVector(dx: 0, dy: dy), at: .zero, phase: phase, isPrecise: true, source: pan, time: time, context: &context).scrolls
+        }
+        _ = step(.began, 0, 0)
+        _ = step(.changed, 20, 0.02)
+        #expect(step(.ended, 0, 0.03).last?.momentumPhase == .began)
+        #expect(step(.began, -1, 0.04).map(\.momentumPhase) == [.cancelled, .none])
+        #expect(pointer.advance(to: 1, context: context).isEmpty)
+        _ = step(.changed, -20, 0.06)
+        #expect(step(.ended, 0, 0.3).map(\.phase) == [.ended])
+        #expect(pointer.isIdle)
+    }
+
+    /// Distance after lift in view points. The fitted view is half the size of the remote display.
+    private func coast(after steps: [Double], interval: Double = 0.02, release: Double) -> Double {
+        var pointer = PointerInterpreter()
+        var context = fittedContext()
+        func step(_ phase: ScrollEvent.Phase, _ dy: Double, _ time: Double) {
+            _ = pointer.scroll(
+                by: ViewVector(dx: 0, dy: dy), at: .zero, phase: phase, isPrecise: true,
+                source: .pan(velocity: ViewVector(dx: 0, dy: release)), time: time, context: &context
+            )
+        }
+        for (index, dy) in steps.enumerated() {
+            step(index == 0 ? .began : .changed, dy, Double(index) * interval)
+        }
+        step(.ended, 0, Double(steps.count) * interval)
+        var distance = 0.0
+        for _ in 0..<200 {
+            guard let deadline = pointer.nextDeadline else { break }
+            for event in pointer.advance(to: deadline, context: context).scrolls {
+                distance += event.deltaY * context.viewport.scale
+            }
+        }
+        #expect(pointer.isIdle)
+        return distance
+    }
+
+    @Test func aSpikeInReleaseVelocityCannotTurnAGentleSwipeIntoAFastFlick() {
+        let gentle = coast(after: [4, 4, 4, 4], release: 4_000)
+        #expect(gentle > 0 && gentle < 40)
+        #expect(coast(after: [1, 1, 1, 1], release: 4_000) == 0)
+        #expect(coast(after: [20, 20, 20, 20], release: 1_000) > 5 * gentle)
+        #expect(coast(after: [20, 20, 20, 20], release: 50) == 0)
+    }
+
+    @Test func aChangeOfDirectionDiscardsThePreviousFlick() {
+        #expect(coast(after: [20, -4], release: 0) == 0)
+        #expect(coast(after: [20, 20, 20, -4], release: 0) == 0)
+        #expect(coast(after: [20, 20, 20, -20], release: 0) < 0)
+    }
+
+    /// The iPad simulator delivers a small scroll as a single pan step, then lift.
+    @Test func aSingleStepCanOnlyCoastInProportionToItsDistance() {
+        #expect(coast(after: [3], release: 783) == 0)
+        let distance = coast(after: [34], release: 2_650)
+        #expect(distance > 0 && distance < 68)
+    }
+
+    @Test func aSingleStepKeepsItsVelocityWhenLiftReportsZero() {
+        var pointer = PointerInterpreter()
+        var context = fittedContext()
+        _ = pointer.scroll(
+            by: ViewVector(dx: 0, dy: 34), at: .zero, phase: .began, isPrecise: true,
+            source: .pan(velocity: ViewVector(dx: 0, dy: 2_650)), time: 1, context: &context
+        )
+        let lift = pointer.scroll(
+            by: .zero, at: .zero, phase: .ended, isPrecise: true,
+            source: .pan(velocity: .zero), time: 1.02, context: &context
+        )
+        #expect(lift.scrolls.map(\.momentumPhase) == [.none, .began])
+        let tick = pointer.advance(to: 1.04, context: context)
+        #expect((tick.scrolls.first?.deltaY ?? 0) > 0)
+    }
+
+    @Test func aQuickReversalCannotCoastInTheOldDirection() {
+        var pointer = PointerInterpreter()
+        var context = fittedContext()
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: 500))
+        _ = pointer.scroll(by: ViewVector(dx: 0, dy: 34), at: .zero, phase: .began, isPrecise: true, source: pan, time: 1, context: &context)
+        _ = pointer.scroll(by: ViewVector(dx: 0, dy: -20), at: .zero, phase: .changed, isPrecise: true, source: pan, time: 1.001, context: &context)
+        let lift = pointer.scroll(
+            by: .zero, at: .zero, phase: .ended, isPrecise: true,
+            source: .pan(velocity: .zero), time: 1.02, context: &context
+        )
+        #expect(lift.scrolls.map(\.phase) == [.ended])
+        #expect(pointer.nextDeadline == nil)
+    }
+
+    @Test func groupingTheSameShortFlickIntoFewerUpdatesDoesNotExtendItsCoast() {
+        let single = coast(after: [34], release: 2_650)
+        let burst = coast(after: [17, 17], interval: 0.001, release: 2_650)
+        let separate = coast(after: [10, 12, 12], interval: 0.01, release: 2_650)
+        #expect(approximately(single, burst))
+        #expect(approximately(single, separate))
+    }
+
+    @Test func theLastShortIntervalHasLessWeightThanThePrecedingMovement() {
+        let steady = coast(after: [30, 6, 6, 6], release: 300)
+        let spike = coast(after: [30, 6, 6, 18], release: 900)
+        #expect(spike > steady && spike < 2 * steady)
+    }
+
+    @Test func aCorrectionAfterAPauseCannotReviveAnEarlierFlick() {
+        var pointer = PointerInterpreter()
+        var context = fittedContext()
+        func step(_ dy: Double, _ time: Double, _ phase: ScrollEvent.Phase) -> [ScrollEvent] {
+            pointer.scroll(
+                by: ViewVector(dx: 0, dy: dy), at: .zero, phase: phase, isPrecise: true,
+                source: .pan(velocity: .zero), time: time, context: &context
+            ).scrolls
+        }
+        _ = step(20, 0, .began)
+        _ = step(20, 0.02, .changed)
+        let lift = step(2, 0.3, .ended)
+        #expect(lift.map(\.phase) == [.changed, .ended])
+        #expect(lift.map(\.deltaY) == [4, 0])
+        #expect(pointer.isIdle)
+    }
+
+    @Test func onlyAPreciseFlickCanStartMomentum() {
+        var context = fittedContext()
+        let fast = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: 800))
+        func scroll(_ source: PointerInterpreter.ScrollSource, precise: Bool = true, enabled: Bool = true, end: ScrollEvent.Phase = .ended) {
+            var pointer = PointerInterpreter()
+            pointer.configuration.momentum = enabled
+            _ = pointer.scroll(by: ViewVector(dx: 0, dy: 10), at: .zero, phase: .began, isPrecise: precise, source: source, time: 0, context: &context)
+            let lift = pointer.scroll(by: .zero, at: .zero, phase: end, isPrecise: precise, source: source, time: 0.01, context: &context)
+            #expect(lift.scrolls.map(\.phase) == [end])
+            #expect(pointer.isIdle && pointer.nextDeadline == nil)
+        }
+        scroll(fast, precise: false)
+        scroll(fast, enabled: false)
+        scroll(fast, end: .cancelled)
+        scroll(.pan(velocity: ViewVector(dx: 0, dy: 50)))
+        scroll(.native(momentum: .none))
+    }
+
+    @Test(arguments: [false, true])
+    func nativeMomentumOwnsTheWholeCoastEvenIfAPanAlreadyStartedIt(afterPan: Bool) {
+        var pointer = PointerInterpreter()
+        var context = fittedContext()
+        let source: PointerInterpreter.ScrollSource = afterPan ? .pan(velocity: ViewVector(dx: 0, dy: 500)) : .native(momentum: .none)
+        _ = pointer.scroll(by: ViewVector(dx: 0, dy: 10), at: .zero, phase: .began, isPrecise: true, source: source, time: 1, context: &context)
+        var events = pointer.scroll(by: .zero, at: .zero, phase: .ended, isPrecise: true, source: source, time: 1.01, context: &context).scrolls
+        #expect((pointer.nextDeadline != nil) == afterPan)
+        for (phase, dy) in [(ScrollEvent.Phase.began, 7.0), (.changed, 4), (.ended, 0)] {
+            events += pointer.scroll(
+                by: ViewVector(dx: 0, dy: dy), at: .zero, phase: .none, isPrecise: true,
+                source: .native(momentum: phase), context: &context
+            ).scrolls
+            #expect(pointer.nextDeadline == nil)
+            #expect(pointer.advance(to: 2, context: context).isEmpty)
+        }
+        #expect(events.filter { $0.momentumPhase == .began }.count == 1)
+        #expect(events.map(\.deltaY).filter { $0 != 0 } == [14, 8])
+        #expect(events.last?.momentumPhase == .ended)
+        #expect(pointer.isIdle)
+    }
+
+    @Test(arguments: [false, true])
+    func resizingTheDisplayEndsAScrollInTheNewLayout(afterLift: Bool) throws {
+        var pointer = PointerInterpreter()
+        var context = fittedContext()
+        let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: 500))
+        _ = pointer.scroll(
+            by: ViewVector(dx: 0, dy: 40), at: ViewPoint(x: 300, y: 200),
+            phase: .began, isPrecise: true, source: pan, time: 1, context: &context
+        )
+        if afterLift {
+            _ = pointer.scroll(by: .zero, at: .zero, phase: .ended, isPrecise: true, source: pan, time: 1.01, context: &context)
+        }
+        context.target = PointerTarget(display: testDisplay, pixelSize: PixelSize(width: 200, height: 100), layoutGeneration: 8)
+        let effects = afterLift ? pointer.advance(to: 1.03, context: context) : pointer.cancelScroll(context: context)
+        let end = try #require(effects.scrolls.first)
+        #expect(end.layoutGeneration == 8)
+        #expect(end.position == PixelPoint(x: 199, y: 99))
+        #expect((afterLift ? end.momentumPhase : end.phase) == .cancelled)
+        #expect(pointer.isIdle)
     }
 
     @Test func wheelNotchesAreLinesNotPixels() {
