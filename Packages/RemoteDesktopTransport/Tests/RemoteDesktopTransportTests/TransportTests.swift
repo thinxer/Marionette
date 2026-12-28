@@ -327,6 +327,18 @@ private final class CoalescingSOCKSProxy: Sendable {
         await stream.close()
     }
 
+    @Test func onlyTailscaleNamesBypassTheProxyInDebugBuilds() {
+        #if DEBUG
+        #expect(TCPByteStream.bypassesSystemProxy(host: "desktop.example.ts.net"))
+        #expect(TCPByteStream.bypassesSystemProxy(host: "desktop.example.TS.NET."))
+        #else
+        #expect(!TCPByteStream.bypassesSystemProxy(host: "desktop.example.ts.net"))
+        #endif
+        #expect(!TCPByteStream.bypassesSystemProxy(host: "desktop.ts.net.example.org"))
+        #expect(!TCPByteStream.bypassesSystemProxy(host: "other-examplets.net"))
+        #expect(!TCPByteStream.bypassesSystemProxy(host: "192.0.2.1"))
+    }
+
     @Test func aProxyInTheSystemSettingsIsFoundForEachDestination() {
         let settings = [
             "SOCKSEnable": 1, "SOCKSProxy": "10.0.0.9", "SOCKSPort": 1080,

@@ -60,10 +60,22 @@ public final class TCPByteStream: ByteStream {
     /// network access": it accepts only once fully awake, 9–11 s after the first attempt (measured,
     /// macOS 15.6); rootshell allows 3 × 10 s.
     public static func connect(to endpoint: Endpoint, timeout: Duration = .seconds(30)) async throws -> TCPByteStream {
-        try await connect(to: endpoint, timeout: timeout, socksProxy: SystemSOCKSProxy.endpoint(forHost: endpoint.host, port: endpoint.port))
+        let direct = bypassesSystemProxy(host: endpoint.host)
+        let proxy = direct ? nil : SystemSOCKSProxy.endpoint(forHost: endpoint.host, port: endpoint.port)
+        return try await connect(to: endpoint, timeout: timeout, socksProxy: proxy, preferDirect: direct)
     }
 
-    static func connect(to endpoint: Endpoint, timeout: Duration, socksProxy: Endpoint?) async throws -> TCPByteStream {
+    static func bypassesSystemProxy(host: String) -> Bool {
+        #if DEBUG
+        // Let Tailscale resolve its own names and route the connection over the tunnel.
+        let name = host.lowercased()
+        return name.hasSuffix(".ts.net") || name.hasSuffix(".ts.net.")
+        #else
+        return false
+        #endif
+    }
+
+    static func connect(to endpoint: Endpoint, timeout: Duration, socksProxy: Endpoint?, preferDirect: Bool = false) async throws -> TCPByteStream {
         guard NWEndpoint.Port(rawValue: endpoint.port) != nil else {
             throw TransportError.unreachable(detail: String(localized: "invalid port \(endpoint.port)", bundle: #bundle))
         }
@@ -82,7 +94,7 @@ public final class TCPByteStream: ByteStream {
                 throw error
             }
         }
-        let (connection, queue) = try await dial(endpoint, bypassingProxies: false, deadline: deadline)
+        let (connection, queue) = try await dial(endpoint, bypassingProxies: preferDirect, deadline: deadline)
         let peer = numericPeer(of: connection)
         // A direct connection reaches the port it asked for. Any other port is a proxy the system
         // chose: one from a PAC file, or the SOCKS proxy that needed the system's saved login.
