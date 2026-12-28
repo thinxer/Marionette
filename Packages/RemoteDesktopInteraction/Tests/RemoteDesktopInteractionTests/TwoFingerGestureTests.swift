@@ -385,9 +385,8 @@ private func twoUp<I: GestureInterpreter>(
     @Test func aFlickCoastsAndDecays() throws {
         var rig = Rig(TouchInterpreter(configuration: .testing))
         let lift = flick(&rig)
-        let tail = rig.log.scrolls.suffix(2)
-        #expect(tail.map(\.phase) == [.ended, .none])
-        #expect(tail.last?.momentumPhase == .began)
+        #expect(rig.log.scrolls.last?.phase == .ended)
+        #expect(rig.log.scrolls.allSatisfy { $0.momentumPhase == .none })
         #expect(!rig.interpreter.isIdle)
         let deadline = try #require(rig.interpreter.nextDeadline)
         #expect(approximately(deadline, lift + 1.0 / 60.0))
@@ -397,7 +396,8 @@ private func twoUp<I: GestureInterpreter>(
         let coast = Array(rig.log.scrolls[before...])
         #expect(coast.count > 10)
         #expect(coast.allSatisfy { $0.phase == .none && $0.position == PixelPoint(x: 240, y: 200) })
-        #expect(coast.dropLast().allSatisfy { $0.momentumPhase == .changed })
+        #expect(coast.first?.momentumPhase == .began)
+        #expect(coast.dropFirst().dropLast().allSatisfy { $0.momentumPhase == .changed })
         #expect(coast.last?.momentumPhase == .ended)
         // Same direction as the fingers were going, shrinking every tick.
         let steps = coast.dropLast().map(\.deltaY)
@@ -425,11 +425,13 @@ private func twoUp<I: GestureInterpreter>(
         #expect(momentum.filter { $0 == .began }.count == 1)
     }
 
-    @Test func cancelStopsTheCoast() {
+    @Test func cancellingBeforeTheFirstTickSendsNoMomentum() {
         var rig = Rig(TouchInterpreter(configuration: .testing))
         _ = flick(&rig)
-        #expect(rig.cancel().scrolls.map(\.momentumPhase) == [.cancelled])
+        rig.cancel()
+        #expect(rig.log.scrolls.allSatisfy { $0.momentumPhase == .none })
         #expect(rig.interpreter.isIdle)
+        #expect(rig.interpreter.nextDeadline == nil)
     }
 
     @Test func noCoastWhenDisabledSlowOrPaused() {

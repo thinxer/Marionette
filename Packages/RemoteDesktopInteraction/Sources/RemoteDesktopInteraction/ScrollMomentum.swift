@@ -142,6 +142,14 @@ struct ScrollMomentum: Sendable, Hashable {
         var target: PointerTarget
         /// Only a simulated coast needs a timer.
         var lastTick: Double?
+        var hasMoved = false
+
+        mutating func move(by delta: ViewVector, modifiers: KeyModifiers, into out: inout [InteractionEffect]) {
+            guard delta != .zero else { return }
+            let phase: ScrollEvent.Phase = hasMoved ? .changed : .began
+            out.append(target.scroll(at: position, by: delta, momentum: phase, modifiers: modifiers))
+            hasMoved = true
+        }
     }
 
     private var coast: Coast?
@@ -153,8 +161,8 @@ struct ScrollMomentum: Sendable, Hashable {
     var isActive: Bool { coast != nil }
     var nextDeadline: Double? { coast?.lastTick.map { $0 + GestureEngine.tickInterval } }
 
-    /// Native momentum owns every step, including zero-distance phase changes. If the
-    /// source starts reporting it after lift, hand over the existing coast without a second begin.
+    /// Native momentum takes over a simulated coast without a second begin, even if the
+    /// source reports its own begin before it has any movement.
     mutating func receive(
         _ phase: ScrollEvent.Phase, delta: ViewVector, at position: PixelPoint,
         context: InteractionContext, into out: inout [InteractionEffect]
@@ -163,23 +171,23 @@ struct ScrollMomentum: Sendable, Hashable {
             cancel(context: context, into: &out)
             return
         }
-        var step = phase
         if phase == .began {
             if coast != nil {
-                step = .changed
                 coast?.lastTick = nil
             } else {
                 coast = Coast(velocity: .zero, factor: 1, position: position, target: target, lastTick: nil)
             }
         }
-        guard let current = coast, current.lastTick == nil else { return }
-        out.append(target.scroll(at: current.position, by: delta, momentum: step, modifiers: context.modifiers))
-        if phase == .ended || phase == .cancelled { coast = nil }
+        guard coast?.lastTick == nil else { return }
+        coast?.move(by: delta, modifiers: context.modifiers, into: &out)
+        if phase == .ended || phase == .cancelled {
+            finish(phase, context: context, into: &out)
+        }
     }
 
     mutating func start(
         velocity: ViewVector, lastMove: Double, at time: Double, position: PixelPoint,
-        configuration: GestureConfiguration, context: InteractionContext, into out: inout [InteractionEffect]
+        configuration: GestureConfiguration, context: InteractionContext
     ) {
         guard let target = context.target, configuration.momentum,
               time.isFinite, time >= lastMove, time - lastMove <= Self.maximumPause,
@@ -189,7 +197,6 @@ struct ScrollMomentum: Sendable, Hashable {
             velocity: velocity, factor: configuration.scrollFactor(in: context),
             position: position, target: target, lastTick: time
         )
-        out.append(target.scroll(at: position, momentum: .began, modifiers: context.modifiers))
     }
 
     mutating func advance(to time: Double, context: InteractionContext, into out: inout [InteractionEffect]) {
@@ -207,20 +214,23 @@ struct ScrollMomentum: Sendable, Hashable {
         let delta = current.velocity * travel * current.factor
         current.velocity = current.velocity * decay
         current.lastTick = time
-        out.append(current.target.scroll(at: current.position, by: delta, momentum: .changed, modifiers: context.modifiers))
+        current.move(by: delta, modifiers: context.modifiers, into: &out)
+        coast = current
         if current.velocity.length < Self.stopSpeed {
-            out.append(current.target.scroll(at: current.position, momentum: .ended, modifiers: context.modifiers))
-            coast = nil
-        } else {
-            coast = current
+            finish(.ended, context: context, into: &out)
         }
     }
 
     mutating func cancel(context: InteractionContext, into out: inout [InteractionEffect]) {
+        finish(.cancelled, context: context, into: &out)
+    }
+
+    private mutating func finish(_ phase: ScrollEvent.Phase, context: InteractionContext, into out: inout [InteractionEffect]) {
         guard let coast else { return }
         self.coast = nil
+        guard coast.hasMoved else { return }
         let target = coast.target.forScrollEnd(in: context)
-        out.append(target.scroll(at: target.clamp(coast.position), momentum: .cancelled, modifiers: context.modifiers))
+        out.append(target.scroll(at: target.clamp(coast.position), momentum: phase, modifiers: context.modifiers))
     }
 }
 

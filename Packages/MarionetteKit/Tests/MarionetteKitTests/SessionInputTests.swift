@@ -8,6 +8,12 @@ import RemoteDesktopSimulated
 import Testing
 @testable import MarionetteKit
 
+private extension SimulatedSession {
+    var scrolls: [ScrollEvent] {
+        receivedInput.compactMap { if case .scroll(let scroll) = $0 { scroll } else { nil } }
+    }
+}
+
 @MainActor
 @Suite struct SessionInputTests {
     @Test func optionTabIsCommandTabIfSettingsSaysSo() async throws {
@@ -227,17 +233,16 @@ import Testing
         let model = try await fixture.connectedModel()
         defer { model.disconnect() }
         let session = fixture.backend.sessions[0]
-        func scrolls() -> [ScrollEvent] {
-            session.receivedInput.compactMap { if case .scroll(let scroll) = $0 { scroll } else { nil } }
-        }
         let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: -600))
         model.pointerScrolled(by: ViewVector(dx: 0, dy: -10), at: .zero, phase: .began, source: pan)
         model.pointerScrolled(by: .zero, at: .zero, phase: .ended, source: pan)
-        try await waitUntil { scrolls().contains { $0.momentumPhase == .changed && $0.deltaY < 0 } }
+        try await waitUntil { session.scrolls.contains { $0.momentumPhase == .changed && $0.deltaY < 0 } }
         model.sceneDidResignActive()
-        let events = scrolls()
+        let events = session.scrolls
         #expect(events.prefix(3).map(\.phase) == [.began, .ended, .none])
-        #expect(events.filter { $0.momentumPhase == .began }.count == 1)
+        let begins = events.filter { $0.momentumPhase == .began }
+        #expect(begins.count == 1)
+        #expect((begins.first?.deltaY ?? 0) < 0)
         #expect(events.last?.momentumPhase == .cancelled)
         #expect(session.receivedInput.last == .releaseAll)
     }
@@ -251,11 +256,10 @@ import Testing
         model.pointerScrolled(by: ViewVector(dx: 0, dy: -80), at: .zero, phase: .began, source: pan)
         model.pointerScrollMayBegin()
         model.pointerScrolled(by: .zero, at: .zero, phase: .ended, source: pan)
+        try await waitUntil { session.scrolls.contains { $0.momentumPhase == .began } }
         model.pointerScrollMayBegin()
         model.pointerScrollMayBegin()
-        let scrolls = session.receivedInput.compactMap { event -> ScrollEvent? in
-            if case .scroll(let scroll) = event { scroll } else { nil }
-        }
+        let scrolls = session.scrolls.filter { $0.momentumPhase != .changed }
         #expect(scrolls.map(\.phase) == [.began, .ended, .none, .none])
         #expect(scrolls.map(\.momentumPhase) == [.none, .none, .began, .cancelled])
         #expect(scrolls.last?.deltaY == 0)
@@ -266,14 +270,11 @@ import Testing
         let model = try await fixture.connectedModel()
         defer { model.disconnect() }
         let session = fixture.backend.sessions[0]
-        for phase in [ScrollEvent.Phase.began, .changed, .ended] {
+        for (phase, dy) in [(ScrollEvent.Phase.began, 4.0), (.changed, 2), (.ended, 0)] {
             model.pointerScrollMayBegin()
-            model.pointerScrolled(by: .zero, at: .zero, phase: .none, source: .native(momentum: phase))
+            model.pointerScrolled(by: ViewVector(dx: 0, dy: dy), at: .zero, phase: .none, source: .native(momentum: phase))
         }
-        let phases = session.receivedInput.compactMap { event -> ScrollEvent.Phase? in
-            if case .scroll(let scroll) = event { scroll.momentumPhase } else { nil }
-        }
-        #expect(phases == [.began, .changed, .ended])
+        #expect(session.scrolls.map(\.momentumPhase) == [.began, .changed, .ended])
     }
 
     @Test(arguments: [TouchSample.Phase.began, .moved, .ended])
@@ -283,6 +284,9 @@ import Testing
         defer { model.disconnect() }
         model.setInputMode(.trackpad)
         let session = fixture.backend.sessions[0]
+        func momentumBoundaries() -> [ScrollEvent.Phase] {
+            session.scrolls.map(\.momentumPhase).filter { $0 != .none && $0 != .changed }
+        }
         let start = fixture.clock.uptime
         func fingers(_ phase: TouchSample.Phase, _ y: Double, _ delay: Double) {
             model.handleTouches([1, 2].map { id in
@@ -291,31 +295,29 @@ import Testing
         }
         fingers(.began, 50, 0)
         if lastTouch != .began { fingers(.moved, 70, 0.02) }
-        if lastTouch == .ended { fingers(.ended, 70, 0.03) }
+        if lastTouch == .ended {
+            fingers(.ended, 70, 0.03)
+            try await waitUntil { momentumBoundaries() == [.began] }
+        }
         let pan = PointerInterpreter.ScrollSource.pan(velocity: ViewVector(dx: 0, dy: -500))
         model.pointerScrolled(by: ViewVector(dx: 0, dy: -10), at: .zero, phase: .began, source: pan)
         if lastTouch == .moved {
             fingers(.ended, 70, 0.03)
-            let phases = session.receivedInput.compactMap { event -> ScrollEvent.Phase? in
-                if case .scroll(let step) = event { step.phase } else { nil }
-            }
-            #expect(phases == [.began, .cancelled, .began])
+            #expect(session.scrolls.map(\.phase) == [.began, .cancelled, .began])
             model.cancelGestures()
             return
         }
         model.pointerScrolled(by: .zero, at: .zero, phase: .ended, source: pan)
+        try await waitUntil { momentumBoundaries().last == .began }
         if lastTouch == .began {
             fingers(.moved, 70, 0.05)
             fingers(.ended, 70, 0.06)
+            try await waitUntil { momentumBoundaries().last == .began }
             model.cancelGestures()
         } else {
             fingers(.began, 50, 0.05)
         }
-        let momentum = session.receivedInput.compactMap { event -> ScrollEvent.Phase? in
-            guard case .scroll(let step) = event, step.momentumPhase != .none else { return nil }
-            return step.momentumPhase
-        }
-        #expect(momentum == [.began, .cancelled, .began, .cancelled])
+        #expect(momentumBoundaries() == [.began, .cancelled, .began, .cancelled])
     }
 
     @Test func thePencilClicksWhereItTouches() async throws {

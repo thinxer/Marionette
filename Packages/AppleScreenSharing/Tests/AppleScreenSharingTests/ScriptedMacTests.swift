@@ -933,14 +933,60 @@ private func expected(width: Int, height: Int, generation: (Int, Int) -> Int = {
                 }
             }
         }
-        await until("the scrolls", timeout: .seconds(6)) { fields().count >= 7 }
-        try await Task.sleep(for: .milliseconds(200))
+        await until("the final wheel notch", timeout: .seconds(6)) { fields().last?.flags == 0 }
         // Precise deltas are pixels of this 2x display, sent as points; a wheel notch is ten points.
         let received = fields()
         #expect(received.map(\.dy) == [-15, -15, 0, -10, -5, 0, 10])
         #expect(received.map(\.phase) == [1, 2, 4, 0, 0, 0, 0])
         #expect(received.map(\.momentum) == [0, 0, 0, 1, 2, 3, 0])
         #expect(received.map(\.flags) == [2, 2, 2, 2, 2, 2, 0])
+        await session.disconnect()
+    }
+
+    /// On a 2x display the first movement can still be less than a point.
+    @Test func momentumBeginsOnlyWhenAWholePointReachesTheMac() async throws {
+        let transport = ScriptedMacTransport()
+        let session = try await AppleScreenSharingBackend().connect(request(transport))
+        let mac = transport.latest
+        let display = try #require(session.layout.displays.first)
+        let generation = session.layout.generation
+        func scroll(_ dx: Double, _ phase: ScrollEvent.Phase, momentum: ScrollEvent.Phase = .none) {
+            session.input.send(.scroll(ScrollEvent(
+                display: display.id, position: PixelPoint(x: 10, y: 20), deltaX: dx, deltaY: 0, isPrecise: true,
+                phase: phase, momentumPhase: momentum, layoutGeneration: generation
+            )))
+        }
+        for end in [ScrollEvent.Phase.ended, .cancelled] {
+            scroll(4, .began)
+            scroll(0, .ended)
+            scroll(0, .none, momentum: .began)
+            scroll(1, .none, momentum: .changed)
+            scroll(0, .none, momentum: end)
+        }
+        scroll(4, .began)
+        scroll(0, .ended)
+        scroll(1, .none, momentum: .began)
+        scroll(0.5, .none, momentum: .changed)
+        scroll(0.5, .none, momentum: .changed)
+        scroll(4, .none, momentum: .changed)
+        scroll(0, .none, momentum: .ended)
+
+        func packets() -> [Data] {
+            mac.record.withLock {
+                $0.messages.compactMap { if case .event(11, let message) = $0 { message } else { nil } }
+            }
+        }
+        let lift = [
+            ClientMessage.scroll(deltaX: 2, deltaY: 0, x: 10, y: 20, phase: 1),
+            ClientMessage.scroll(deltaX: 0, deltaY: 0, x: 10, y: 20, phase: 4),
+        ]
+        let coast = [
+            ClientMessage.scroll(deltaX: 1, deltaY: 0, x: 10, y: 20, momentumPhase: 1),
+            ClientMessage.scroll(deltaX: 2, deltaY: 0, x: 10, y: 20, momentumPhase: 2),
+            ClientMessage.scroll(deltaX: 0, deltaY: 0, x: 10, y: 20, momentumPhase: 3),
+        ]
+        await until("the end of the coast", timeout: .seconds(6)) { packets().suffix(2) == coast.suffix(2) }
+        #expect(packets() == lift + lift + lift + coast)
         await session.disconnect()
     }
 

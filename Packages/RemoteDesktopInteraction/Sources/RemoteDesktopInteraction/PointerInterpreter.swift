@@ -206,7 +206,7 @@ public struct PointerInterpreter: Sendable, Hashable {
             momentum.start(
                 velocity: active.velocity.release(reported: velocity),
                 lastMove: active.velocity.lastMove, at: time, position: active.position,
-                configuration: configuration, context: context, into: &out
+                configuration: configuration, context: context
             )
         }
         return out

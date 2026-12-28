@@ -732,7 +732,11 @@ Mac took every kind without the viewer setting anything.
   and forward in Safari; the same scroll without phases did nothing. The phase-began event must carry
   the first movement: Safari takes the swipe's direction from it, and a motionless began followed by
   movement did not navigate.
-- Momentum events (scroll phase 0, momentum 1/2/3) carry a scroll on after the fingers lift.
+- Finger lift ends the scroll (scroll phase 4, momentum 0). During momentum the scroll phase stays
+  at 0. The first nonzero point delta carries momentum phase 1, subsequent steps carry 2 and the
+  end carries 3. Without a nonzero point delta there is no momentum sequence. Safari ignores the
+  entire coast if it begins with zero points, even though AppKit receives every delta. No delay
+  after lift is needed *(observed in Safari on macOS)*.
 
 ### Touches (`0x26`)
 

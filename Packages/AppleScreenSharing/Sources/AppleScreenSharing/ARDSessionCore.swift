@@ -199,7 +199,7 @@ final class ARDSessionCore: Sendable, InputSink {
         /// the one before was.
         var lastInputAt: ContinuousClock.Instant?
         var scrollRemainder: (x: Double, y: Double) = (0, 0)
-        /// A scroll began without moving; it is sent with the first movement.
+        /// The current scroll or its momentum has yet to cover a whole point.
         var isScrollBeginHeld = false
         var audio: AsyncStream<AudioChunk>.Continuation?
         /// High Performance: which display each picture leg carries, by leg index.
@@ -564,29 +564,26 @@ final class ARDSessionCore: Sendable, InputSink {
                 }
                 // The Mac scrolls by a distance in points. Wheel notches count ten points each.
                 let unit = scroll.isPrecise ? 1 / placement.scale : 10
-                if scroll.phase == .began { shared.scrollRemainder = (0, 0) }
+                let isMomentum = scroll.momentumPhase != .none
+                if !isMomentum, scroll.phase == .began { shared.scrollRemainder = (0, 0) }
                 let x = scroll.deltaX * unit + shared.scrollRemainder.x
                 let y = scroll.deltaY * unit + shared.scrollRemainder.y
                 let wholeX = x.rounded(.towardZero)
                 let wholeY = y.rounded(.towardZero)
                 shared.scrollRemainder = (x - wholeX, y - wholeY)
-                // A phase change matters even without distance: swipe navigation and rubber-banding
-                // in the Mac's apps follow the phases, and do nothing without them.
-                var phase = Self.scrollPhase(scroll.phase)
-                let momentum = Self.momentumPhase(scroll.momentumPhase)
-                // The Mac's apps take a swipe's direction from its first event, as a trackpad
-                // reports it: "began" carries the first movement. One without is held until then.
+                // Safari takes a swipe's direction from its first event and ignores a coast
+                // that begins with zero points. Check both after converting pixels to points.
+                var phase = isMomentum ? scroll.momentumPhase : scroll.phase
                 let moves = wholeX != 0 || wholeY != 0
                 switch phase {
-                case .began where !moves:
-                    shared.isScrollBeginHeld = true
-                    return
+                case .began:
+                    shared.isScrollBeginHeld = !moves
+                    guard moves else { return }
                 case .changed where shared.isScrollBeginHeld:
                     guard moves else { return }
                     shared.isScrollBeginHeld = false
                     phase = .began
                 case .ended, .cancelled:
-                    // Fingers that touched and lifted without moving scrolled nothing.
                     if shared.isScrollBeginHeld {
                         shared.isScrollBeginHeld = false
                         return
@@ -594,10 +591,12 @@ final class ARDSessionCore: Sendable, InputSink {
                 default:
                     break
                 }
-                guard moves || phase != .none || momentum != .none else { return }
+                guard moves || phase != .none else { return }
                 messages.append(ClientMessage.scroll(
                     deltaX: Int32(clamping: Int(wholeX)), deltaY: Int32(clamping: Int(wholeY)), x: position.x, y: position.y,
-                    phase: phase.rawValue, momentumPhase: momentum.rawValue, flags: scroll.isPrecise ? .continuous : []
+                    phase: isMomentum ? 0 : Self.scrollPhase(phase).rawValue,
+                    momentumPhase: isMomentum ? Self.momentumPhase(phase).rawValue : 0,
+                    flags: scroll.isPrecise ? .continuous : []
                 ))
             case .gesture(let gesture):
                 shared.restingPointer = nil

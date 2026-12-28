@@ -863,7 +863,7 @@ struct GestureEngine: Sendable, Hashable {
         if phase == .ended {
             momentum.start(
                 velocity: gesture.velocity.value, lastMove: gesture.lastMoveTime, at: time,
-                position: gesture.scrollPosition, configuration: configuration, context: context, into: &out
+                position: gesture.scrollPosition, configuration: configuration, context: context
             )
         }
     }
