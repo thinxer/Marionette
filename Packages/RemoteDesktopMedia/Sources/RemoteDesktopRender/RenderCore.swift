@@ -49,9 +49,9 @@ final class RenderCore {
         }
     }
 
-    /// What SDR frames are drawn into, and what offscreen renders read back.
+    /// What SDR frames are drawn into.
     static let pixelFormat = MTLPixelFormat.bgra8Unorm
-    /// What HDR frames are drawn into: PQ-encoded, passed through as they come.
+    /// PQ passes through unchanged for Core Animation to tone-map.
     static let hdrPixelFormat = MTLPixelFormat.bgr10a2Unorm
     /// Where a Mac puts SDR white in its PQ pictures: its desktop's white measured at 100 nits
     /// (macOS 27 and macOS 15). The pointer and the background are drawn at that level too.
@@ -99,12 +99,13 @@ final class RenderCore {
     }
 
     /// Draws the same composition into a texture and reads it back.
-    func renderOffscreen(_ inputs: RenderInputs, pixelWidth: Int, pixelHeight: Int) -> CGImage? {
-        guard pixelWidth > 0, pixelHeight > 0, pixelWidth <= 16_384, pixelHeight <= 16_384,
-              let pipelines = loadPipelines(for: Self.pixelFormat)
+    func renderOffscreen(_ inputs: RenderInputs, pixelWidth: Int, pixelHeight: Int, format: MTLPixelFormat) -> Data? {
+        guard format == Self.pixelFormat || format == Self.hdrPixelFormat,
+              pixelWidth > 0, pixelHeight > 0, pixelWidth <= 16_384, pixelHeight <= 16_384,
+              let pipelines = loadPipelines(for: format)
         else { return nil }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: Self.pixelFormat,
+            pixelFormat: format,
             width: pixelWidth,
             height: pixelHeight,
             mipmapped: false
@@ -146,7 +147,7 @@ final class RenderCore {
                 mipmapLevel: 0
             )
         }
-        return Imaging.image(bgra: data, width: pixelWidth, height: pixelHeight, bytesPerRow: bytesPerRow)
+        return data
     }
 
     // MARK: Drawing

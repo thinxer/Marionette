@@ -47,11 +47,14 @@ Each layer depends only on the ones below it.
 - **Front ends read capabilities, not back-end identity.** A control exists because the session
   offers the capability, and shows the reason when it does not.
 - **A frame's surface says what it is.** Frames are 8-bit BGRA, or 10-bit RGB (`l10r`) for an HDR
-  display, tagged with their colour space; the renderer sets its layer up from each frame, passing
-  PQ through to an EDR layer that Core Animation tone-maps to the screen. The front end only asks
-  for HDR (`VirtualDisplayRequest.wantsHDR`, `SessionOptions.wantsHDR`) while High Dynamic Range is
-  on and the screen showing a display can show it; the back end grants it where the device decodes
-  it and the Mac makes it.
+  display, tagged with their colour space. Metal passes PQ through to Core Animation. The Display P3
+  profile carries headroom adaptive gain curves (HAGC) that keep the Mac's 100-nit desktop white
+  level with the local UI. The profile assumes a 1,000-nit source peak to match the
+  [clipping limit](https://www.apple.com/pro-display-xdr/pdf/Pro_Display_White_Paper_Feb_2020.pdf#page=18)
+  of the HDR Video (P3-ST 2084) preset that [Screen Sharing uses for reference viewing](https://support.apple.com/guide/mac-help/mchl1883115d/mac).
+  The front end requests HDR (`VirtualDisplayRequest.wantsHDR`, `SessionOptions.wantsHDR`) when
+  High Dynamic Range is on, the screen supports HDR and the system can load the profile (iOS 27
+  or later). The back end grants it where the device decodes it and the Mac makes it.
 - **To the system keyboard the remote display is a text view.** The keyboard repeats a held Delete,
   and replaces what dictation or swipe typing put in, only where it can see text. The remote text
   cannot be seen, so `KeyboardDocument` stands in for it and turns the keyboard's edits into Delete

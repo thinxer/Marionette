@@ -32,8 +32,8 @@ public final class DisplayRenderer: Sendable {
         var inputs = RenderInputs()
         var isRenderScheduled = false
         var contentsScale = 0.0
-        /// The colour space the layer is tagged with; `nil` until the first frame says.
-        var layerColorSpace: CGColorSpace?
+        /// The source colour space, before adding a display profile.
+        var frameColorSpace: CGColorSpace?
         /// The frames are HDR (PQ-encoded), and the layer is set up to show them so.
         var showsHDR = false
         var texturePath: TexturePath?
@@ -66,6 +66,9 @@ public final class DisplayRenderer: Sendable {
     private let layerBox = LayerBox()
     private let coreBox: CoreBox?
 
+    /// Ask the Mac for HDR only when Core Animation can use the desktop gain curves.
+    public static var supportsHDRToneMapping: Bool { DesktopHDRProfile.colorSpace != nil }
+
     /// Creates a renderer on the system's default GPU. Without one the renderer is inert: it accepts
     /// everything, keeps the last frame for ``snapshot(maximumPixelDimension:)``, and draws nothing.
     public init() {
@@ -77,8 +80,7 @@ public final class DisplayRenderer: Sendable {
         layer.pixelFormat = RenderCore.pixelFormat
         layer.framebufferOnly = true
         layer.isOpaque = true
-        // Pixels pass through untouched; the layer is tagged with the frames' colour space (sRGB
-        // until one arrives, see `submit(_:)`) so the system matches it to the panel.
+        // The layer takes the frame's colour space on arrival so the system matches it to the panel.
         layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         // The host view moves and resizes the layer during layout; none of that should animate.
         layer.actions = ["bounds": NSNull(), "position": NSNull(), "contents": NSNull(), "transform": NSNull()]
@@ -255,60 +257,60 @@ public final class DisplayRenderer: Sendable {
         // P3 with PQ; the surface says which.
         let space = Imaging.colorSpace(of: frame.surface)
         let isHDR = Imaging.isPQ(frame.surface)
-        let (waiters, newSpace, newHDR): ([CheckedContinuation<Void, Never>], CGColorSpace?, Bool?) = state.withLock { state in
+        let (waiters, changed): ([CheckedContinuation<Void, Never>], Bool) = state.withLock { state in
             state.inputs.frame = frame
             state.inputs.frameSerial &+= 1
-            var changedSpace: CGColorSpace?
-            if let space, state.layerColorSpace != space {
-                state.layerColorSpace = space
-                changedSpace = space
-            }
-            var changedHDR: Bool?
-            if state.showsHDR != isHDR {
-                state.showsHDR = isHDR
-                changedHDR = isHDR
-            }
+            let changed = state.frameColorSpace != space || state.showsHDR != isHDR
+            state.frameColorSpace = space
+            state.showsHDR = isHDR
             defer { state.firstFrameWaiters.removeAll() }
-            return (Array(state.firstFrameWaiters.values), changedSpace, changedHDR)
+            return (Array(state.firstFrameWaiters.values), changed)
         }
-        if newSpace != nil || newHDR != nil {
+        if changed {
             let box = layerBox
             let apply: @MainActor () -> Void = {
-                if let newHDR { Self.configure(box.layer, forHDR: newHDR) }
-                if let newSpace { box.layer.colorspace = newSpace }
+                Self.configure(box.layer, colorSpace: space, isHDR: isHDR)
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated(apply)
             } else {
-                Task { @MainActor in apply() }
+                Task { @MainActor in
+                    apply()
+                    // The first draw can precede the format change, and an idle Mac may
+                    // send just one frame. Draw it again into the new drawable.
+                    self.setNeedsRender()
+                }
             }
         }
         for waiter in waiters { waiter.resume() }
         setNeedsRender()
     }
 
-    /// How bright the brightest part of a Mac's HDR picture is taken to be, for tone mapping onto a
-    /// screen with less headroom. A Mac's pictures carry no mastering metadata of their own.
-    static let assumedPeakNits: Float = 1000
-
-    /// Sets a layer up for PQ-encoded HDR frames, passed through as they come, or for SDR ones.
-    /// Core Animation then tone-maps the HDR frames to whatever headroom the screen has: none on an
-    /// SDR monitor, more as the brightness goes down.
+    /// The desktop's gain curves keep white level with native UI. HDR10 video
+    /// metadata would also dim desktop white when the screen has little headroom.
     @MainActor
-    static func configure(_ layer: CAMetalLayer, forHDR isHDR: Bool) {
+    private static func configure(_ layer: CAMetalLayer, colorSpace: CGColorSpace?, isHDR: Bool) {
         layer.pixelFormat = isHDR ? RenderCore.hdrPixelFormat : RenderCore.pixelFormat
         layer.wantsExtendedDynamicRangeContent = isHDR
+        if isHDR, let profile = DesktopHDRProfile.colorSpace {
+            layer.colorspace = profile
+            layer.preferredDynamicRange = .high
+            layer.contentsHeadroom = CGFloat(DesktopHDRProfile.sourcePeak)
+            layer.toneMapMode = .ifSupported
+        } else {
+            layer.colorspace = colorSpace
+            layer.preferredDynamicRange = .standard
+            layer.contentsHeadroom = 0
+            layer.toneMapMode = isHDR ? .never : .automatic
+        }
         // In a screenshot made with an iPhone's buttons, iOS 27 mirrors a layer that has HDR metadata
         // and framebuffer-only drawables top to bottom. On screen it is right either way.
         layer.framebufferOnly = !isHDR
-        layer.edrMetadata = isHDR
-            ? CAEDRMetadata.hdr10(minLuminance: 0.0005, maxLuminance: assumedPeakNits, opticalOutputScale: Float(RenderCore.referenceWhiteNits))
-            : nil
     }
 
     /// The colour space of the frames being shown, once one has arrived.
     public var frameColorSpace: CGColorSpace? {
-        state.withLock { $0.layerColorSpace }
+        state.withLock { $0.frameColorSpace }
     }
 
     /// Whether the frames being shown are HDR, and drawn so.
@@ -379,17 +381,23 @@ public final class DisplayRenderer: Sendable {
         Imaging.image(from: frame.surface, maximumPixelDimension: maximumPixelDimension)
     }
 
-    /// Draws exactly what would be presented — background, display at the current geometry, pointer
-    /// — into an image of the given pixel size, with the geometry's `viewSize` stretched over it.
+    /// Draws the background, display and pointer into an SDR image of the given pixel size,
+    /// with the geometry's `viewSize` stretched over it.
     /// Waits for the GPU; meant for tests.
     public func renderOffscreen(pixelWidth: Int, pixelHeight: Int) -> CGImage? {
+        guard let data = renderPixels(pixelWidth: pixelWidth, pixelHeight: pixelHeight, format: RenderCore.pixelFormat) else { return nil }
+        return Imaging.image(bgra: data, width: pixelWidth, height: pixelHeight, bytesPerRow: pixelWidth * 4)
+    }
+
+    /// For tests. Read the drawable's pixel values before colour matching, including 10-bit PQ.
+    func renderPixels(pixelWidth: Int, pixelHeight: Int, format: MTLPixelFormat) -> Data? {
         guard let coreBox else { return nil }
         let inputs = state.withLock { $0.inputs }
-        let (image, path) = queue.sync {
-            (coreBox.core.renderOffscreen(inputs, pixelWidth: pixelWidth, pixelHeight: pixelHeight), coreBox.core.texturePath)
+        let (data, path) = queue.sync {
+            (coreBox.core.renderOffscreen(inputs, pixelWidth: pixelWidth, pixelHeight: pixelHeight, format: format), coreBox.core.texturePath)
         }
         state.withLock { $0.texturePath = path }
-        return image
+        return data
     }
 
     /// Waits until every draw requested so far has been handed to the GPU. For tests.

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import MarionetteKit
+import RemoteDesktopRender
 import SwiftUI
 import UIKit
 
@@ -57,6 +58,7 @@ struct ScreenHDRReader: UIViewRepresentable {
         func report() {
             guard let screen = window?.windowScene?.screen else { return }
             let showsHDR = ExternalScreen.isHDR(potentialHeadroom: screen.potentialEDRHeadroom)
+                && DisplayRenderer.supportsHDRToneMapping
             if Self.tracing, showsHDR != reported {
                 print("marionette: screen \(Int(screen.bounds.width)) × \(Int(screen.bounds.height)) pt, \(window?.windowScene?.session.role.rawValue ?? "no scene"): EDR headroom \(screen.potentialEDRHeadroom) potential, \(screen.currentEDRHeadroom) now")
             }

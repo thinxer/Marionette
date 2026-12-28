@@ -4,13 +4,14 @@
 import CoreGraphics
 import CoreVideo
 import Foundation
+import ColorSync
 import Metal
 import RemoteDesktopCore
 import Testing
 @testable import RemoteDesktopRender
 
-/// What real back ends publish: surfaces whose alpha byte means nothing, in sRGB (Standard mode) or
-/// Display P3 with the sRGB transfer function (High Performance).
+/// What real back ends publish: opaque surfaces in sRGB (Standard mode) or Display P3 with the
+/// sRGB or PQ transfer function (High Performance).
 @Suite struct SurfaceContractTests {
     private enum Tagging {
         case none
@@ -111,7 +112,12 @@ import Testing
     private static let pqBlack: UInt32 = 0
 
     /// A 10-bit RGB surface as the decoder makes of a Mac's HDR picture: Display P3, PQ.
-    private func hdrFrame(width: Int = 16, height: Int = 8, red: UInt32, green: UInt32, blue: UInt32) throws -> DisplayFrame {
+    private func hdrFrame(red: UInt32, green: UInt32, blue: UInt32) throws -> DisplayFrame {
+        try hdrFrame(width: 16) { _ in SIMD3(red, green, blue) }
+    }
+
+    private func hdrFrame(width: Int, pixel: (Int) -> SIMD3<UInt32>) throws -> DisplayFrame {
+        let height = 8
         let attributes: [CFString: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
             kCVPixelBufferMetalCompatibilityKey: true,
@@ -122,10 +128,13 @@ import Testing
         CVPixelBufferLockBaseAddress(buffer, [])
         let base = try #require(CVPixelBufferGetBaseAddress(buffer))
         let stride = CVPixelBufferGetBytesPerRow(buffer)
-        let word = UInt32(3) << 30 | red << 20 | green << 10 | blue
         for y in 0..<height {
             let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt32.self)
-            for x in 0..<width { row[x] = word.littleEndian }
+            for x in 0..<width {
+                let rgb = pixel(x)
+                let word = UInt32(3) << 30 | rgb.x << 20 | rgb.y << 10 | rgb.z
+                row[x] = word.littleEndian
+            }
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
         CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_P3_D65, .shouldPropagate)
@@ -135,8 +144,27 @@ import Testing
         return DisplayFrame(display: DisplayID(1), surface: .adopting(buffer), pixelSize: size, damage: .full(size), layoutGeneration: 1)
     }
 
+    private func pqRow(_ renderer: DisplayRenderer, width: Int) throws -> [SIMD3<UInt32>] {
+        let data = try #require(renderer.renderPixels(pixelWidth: width, pixelHeight: 8, format: .bgr10a2Unorm))
+        return data.withUnsafeBytes { bytes in
+            (0..<width).map { x in
+                let word = UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: x * 4, as: UInt32.self))
+                return SIMD3(word >> 20 & 1023, word >> 10 & 1023, word & 1023)
+            }
+        }
+    }
+
+    @Test func theShaderPassesAllPQCodesThroughToCoreAnimation() throws {
+        let renderer = DisplayRenderer()
+        let rect = CGRect(x: 0, y: 0, width: 1024, height: 8)
+        renderer.setGeometry(RenderGeometry(viewSize: rect.size, deviceScale: 1, contentFrame: rect))
+        renderer.submit(try hdrFrame(width: 1024) { SIMD3(repeating: UInt32($0)) })
+        let row = try pqRow(renderer, width: 1024)
+        #expect(row.indices.allSatisfy { row[$0] == SIMD3(repeating: UInt32($0)) })
+    }
+
     @MainActor
-    @Test func anHDRFrameSetsTheLayerUpForHDRAndAnSDRFrameSetsItBack() async throws {
+    @Test func anHDRFrameSetsTheLayerUpForHDRAndAnSDRFrameSetsItBack() throws {
         let renderer = DisplayRenderer()
         #expect(renderer.layer.pixelFormat == .bgra8Unorm)
         #expect(!renderer.layer.wantsExtendedDynamicRangeContent)
@@ -145,15 +173,50 @@ import Testing
         #expect(renderer.showsHDR)
         #expect(renderer.layer.pixelFormat == .bgr10a2Unorm)
         #expect(renderer.layer.wantsExtendedDynamicRangeContent)
-        #expect(renderer.layer.edrMetadata != nil)
+        #expect(renderer.layer.edrMetadata == nil)
         #expect(!renderer.layer.framebufferOnly, "an iPhone's screenshot would mirror the picture")
-        #expect(CGColorSpaceIsPQBased(try #require(renderer.layer.colorspace)))
+        let space = try #require(renderer.layer.colorspace)
+        #expect(CGColorSpaceIsPQBased(space))
+        if #available(iOS 27, macOS 27, visionOS 27, *) {
+            #expect(DisplayRenderer.supportsHDRToneMapping)
+            #expect(renderer.layer.toneMapMode == .ifSupported)
+            #expect(renderer.layer.preferredDynamicRange == .high)
+            #expect(renderer.layer.contentsHeadroom == 10)
+            #expect(space.copyICCData() != renderer.frameColorSpace?.copyICCData())
+            let data = try #require(space.copyICCData())
+            let profile = try #require(ColorSyncProfileCreate(data, nil)?.takeRetainedValue())
+            let transform = try #require(profile.headroomAdaptiveGainCurve?.colorVolumeTransform)
+            #expect(transform.customHDRReferenceWhite == 100)
+            let mapping = try #require(transform.adaptiveToneMapping)
+            // The profile stores fractional stops rounded to four decimal places.
+            let peakStops = log2(Float(10))
+            #expect(abs(mapping.baselineHeadroomStops - peakStops) < 0.0001)
+            if case .adaptiveGainCurveMapping(let curves) = mapping.method {
+                #expect(curves.alternateCurves.map(\.headroomStops) == [0, 1, 2, 3])
+                for curve in curves.alternateCurves {
+                    let points = curve.controlPoints
+                    let white = try #require(points.x.firstIndex(of: 1))
+                    #expect(points.y[...white].allSatisfy { $0 == 0 })
+                    #expect(points.x.last == 10)
+                    let reduction = abs(try #require(points.y.last))
+                    #expect(abs(peakStops - reduction - curve.headroomStops) < 0.0001)
+                }
+            } else {
+                Issue.record("Missing desktop gain curves")
+            }
+        } else {
+            #expect(!DisplayRenderer.supportsHDRToneMapping)
+            #expect(renderer.layer.toneMapMode == .never)
+        }
 
         renderer.submit(try frame(alpha: 255, tagging: .colorSpace(CGColorSpace.displayP3)))
         #expect(!renderer.showsHDR)
         #expect(renderer.layer.pixelFormat == .bgra8Unorm)
         #expect(!renderer.layer.wantsExtendedDynamicRangeContent)
+        #expect(renderer.layer.preferredDynamicRange == .standard)
+        #expect(renderer.layer.contentsHeadroom == 0)
         #expect(renderer.layer.edrMetadata == nil)
+        #expect(renderer.layer.toneMapMode == .automatic)
         #expect(renderer.layer.framebufferOnly)
         #expect(renderer.layer.colorspace?.name == CGColorSpace.displayP3)
     }
